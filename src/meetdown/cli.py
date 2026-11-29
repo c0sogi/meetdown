@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -105,6 +106,7 @@ from meetdown.limits import (
 from meetdown.local import run_local_transcription
 from meetdown.local_models import local_dependencies_installed, local_models_overview
 from meetdown.markdown import render_markdown, write_markdown
+from meetdown.paths import resolve_input_path
 from meetdown.notion import (
     NotionUploadConfig,
     NotionUploadError,
@@ -369,9 +371,9 @@ def infer_title(
     if title:
         return title
     if audio_path:
-        return Path(audio_path).stem
+        return unicodedata.normalize("NFC", Path(audio_path).stem)
     if from_json:
-        return Path(from_json).stem
+        return unicodedata.normalize("NFC", Path(from_json).stem)
     return DEFAULT_TITLE
 
 
@@ -1349,7 +1351,7 @@ def execute_options(args: CliOptions) -> int:
     chunk_count: int | None = None
 
     if args.from_json:
-        response_path = Path(args.from_json)
+        response_path = resolve_input_path(args.from_json)
         loaded_response: object = json.loads(response_path.read_text(encoding="utf-8"))
         response = require_json_object(
             loaded_response, ui_text.FROM_JSON_MUST_CONTAIN_OBJECT
@@ -1364,7 +1366,8 @@ def execute_options(args: CliOptions) -> int:
         if not args.audio_path:
             raise ValueError(ui_text.AUDIO_PATH_REQUIRED)
 
-        audio_path = Path(args.audio_path)
+        # Keep the typed name for the output file and title; read the real file.
+        audio_path = resolve_input_path(args.audio_path)
         if not audio_path.is_file():
             raise FileNotFoundError(ui_text.audio_file_not_found(audio_path))
 

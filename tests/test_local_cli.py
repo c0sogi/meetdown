@@ -1,5 +1,6 @@
 import json
 import re
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -131,6 +132,27 @@ def test_local_run_records_the_model_and_costs_nothing(
     assert "--provider local --model light --language auto --start 10m" in markdown
     assert "--compress" not in markdown
     assert "--timeout" not in markdown
+
+
+def test_typed_names_find_recordings_stored_with_decomposed_names(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured: dict[str, object] = {}
+    prepare(tmp_path, monkeypatch, captured)
+    (tmp_path / unicodedata.normalize("NFD", "새로운 녹음 2.m4a")).write_bytes(b"memo")
+    typed = tmp_path / unicodedata.normalize("NFC", "새로운 녹음 2.m4a")
+
+    exit_code = run([str(typed), "--provider", "local", "--json"])
+
+    assert exit_code == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert Path(str(captured["audio"])).read_bytes() == b"memo"
+    assert summary["title"] == unicodedata.normalize("NFC", "새로운 녹음 2")
+    assert Path(summary["output"]).name == unicodedata.normalize(
+        "NFC", "새로운 녹음 2.md"
+    )
 
 
 def test_local_runs_reject_chunk_duration(

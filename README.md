@@ -18,6 +18,11 @@ Run it directly with `uvx`; cloning this repository is not required:
 uvx meetdown meeting.m4a -o meeting.md --api-url "https://your.invoke.url" --api-key "your-secret-key"
 ```
 
+Recordings copied from a Mac or an iPhone often store Korean file names in a
+decomposed Unicode form that looks the same but does not match a typed name.
+meetdown finds such files anyway, and names the transcript after the name you
+typed.
+
 Use the optional Notion extra when you want meetdown to upload the saved
 Markdown file to Notion:
 

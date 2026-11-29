@@ -62,6 +62,7 @@ from meetdown.json_types import (
     as_object_list,
     require_json_object,
 )
+from meetdown.paths import resolve_input_path
 from meetdown.local_models import (
     LocalModelSource,
     missing_local_dependencies,
@@ -452,6 +453,7 @@ def resolve_provider_config(
 def transcribe_with_provider(
     audio_path: str | Path, config: ProviderConfig
 ) -> JsonObject:
+    audio_path = resolve_input_path(audio_path)
     if config.provider == PROVIDER_CLOVA:
         if config.api_url is None or config.api_key is None:
             raise ProviderError(ui_text.missing_provider_config(config.provider))
