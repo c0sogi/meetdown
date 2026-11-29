@@ -23,6 +23,7 @@ from meetdown.constants import (
     DEFAULT_DIARIZATION,
     ERROR_PROVIDER_AMBIGUOUS,
     ERROR_PROVIDER_CREDENTIALS_MISSING,
+    ERROR_PROVIDER_DEPENDENCY_MISSING,
     ERROR_PROVIDER_INVALID_DEFAULT,
     ERROR_PROVIDER_NOT_CONFIGURED,
     GEMINI_API_KEY_ENV_NAMES,
@@ -33,6 +34,7 @@ from meetdown.constants import (
     GEMINI_GENERATE_CONTENT_SUFFIX,
     GEMINI_INLINE_LIMIT_BYTES,
     LANGUAGE_AUTO,
+    LOCAL_MODEL_AUTO,
     MEETDOWN_API_KEY_ENV,
     MEETDOWN_PROVIDER_ENV,
     OPENAI_API_KEY_ENV_NAMES,
@@ -46,6 +48,7 @@ from meetdown.constants import (
     OPENAI_WHISPER_MODEL,
     PROVIDER_CLOVA,
     PROVIDER_GEMINI,
+    PROVIDER_LOCAL,
     PROVIDER_OPENAI,
     PROVIDER_USAGES_KEY,
     SUPPORTED_PROVIDERS,
@@ -58,6 +61,11 @@ from meetdown.json_types import (
     as_number,
     as_object_list,
     require_json_object,
+)
+from meetdown.local_models import (
+    LocalModelSource,
+    missing_local_dependencies,
+    requested_local_model,
 )
 
 _AUDIO_MIME_BY_SUFFIX = {
@@ -118,6 +126,9 @@ class ProviderConfig:
     openai_model: str = OPENAI_DEFAULT_MODEL
     gemini_model: str = GEMINI_DEFAULT_MODEL
     provider_source: ProviderSource = "option"
+    # The local model asked for: best, light, fast, auto, or a Hugging Face ID.
+    local_model: str = LOCAL_MODEL_AUTO
+    local_model_source: LocalModelSource = "default"
 
 
 def is_limit_error_message(status_code: int, body: str) -> bool:
@@ -239,6 +250,10 @@ def infer_provider_from_credentials(
             code=ERROR_PROVIDER_AMBIGUOUS,
         )
 
+    # No API provider is configured; models on this computer need no key.
+    if not missing_local_dependencies():
+        return PROVIDER_LOCAL
+
     raise ProviderSelectionError(
         ui_text.provider_could_not_be_inferred(), code=ERROR_PROVIDER_NOT_CONFIGURED
     )
@@ -266,7 +281,18 @@ def provider_display_model(config: ProviderConfig) -> str:
         return CLOVA_MODEL_DESCRIPTION
     if config.provider == PROVIDER_OPENAI:
         return config.openai_model
+    if config.provider == PROVIDER_LOCAL:
+        return config.local_model
     return config.gemini_model
+
+
+def require_local_dependencies() -> None:
+    missing = missing_local_dependencies()
+    if missing:
+        raise ProviderSelectionError(
+            ui_text.local_extra_missing(missing),
+            code=ERROR_PROVIDER_DEPENDENCY_MISSING,
+        )
 
 
 def _first_value(*values: str | None) -> str | None:
@@ -324,7 +350,22 @@ def resolve_provider_config(
             clova_invoke_url=clova_invoke_url,
             clova_secret_key=clova_secret_key,
         )
-        source = "credentials"
+        source = "installed" if normalized == PROVIDER_LOCAL else "credentials"
+
+    if normalized == PROVIDER_LOCAL:
+        local_model, local_model_source = requested_local_model(model)
+        require_local_dependencies()
+        return ProviderConfig(
+            provider=normalized,
+            language=language,
+            timeout_seconds=timeout_seconds,
+            word_alignment=word_alignment,
+            diarization=diarization,
+            provider_source=source,
+            local_model=local_model,
+            local_model_source=local_model_source,
+        )
+
     resolved_model = provider_model(normalized, model, diarization=diarization)
 
     if normalized == PROVIDER_CLOVA:
@@ -439,6 +480,10 @@ def transcribe_with_provider(
         return transcribe_openai_file(audio_path, config)
     if config.provider == PROVIDER_GEMINI:
         return transcribe_gemini_file(audio_path, config)
+    if config.provider == PROVIDER_LOCAL:
+        from meetdown.local import transcribe_local_file
+
+        return transcribe_local_file(audio_path, config)
     raise ProviderError(ui_text.unsupported_provider(config.provider))
 
 

@@ -70,6 +70,7 @@ from meetdown.constants import (
     GENERIC_API_KEY_PLACEHOLDER,
     GOOGLE_API_KEY_ENV,
     LIMIT_RETRY_CHUNK_SECONDS,
+    MEETDOWN_LOCAL_MODEL_ENV,
     MEETDOWN_PROVIDER_ENV,
     NO_COLOR_ENV,
     NOTION_DUPLICATE_STRATEGIES,
@@ -82,6 +83,7 @@ from meetdown.constants import (
     PROVIDER_API_KEY_PLACEHOLDERS,
     PROVIDER_CLOVA,
     PROVIDER_GEMINI,
+    PROVIDER_LOCAL,
     PROVIDER_OPENAI,
     SUPPORTED_PROVIDERS,
     TEMP_DIR_PREFIX,
@@ -100,6 +102,8 @@ from meetdown.limits import (
     plan_auto_chunk,
     request_limit_seconds,
 )
+from meetdown.local import run_local_transcription
+from meetdown.local_models import local_dependencies_installed, local_models_overview
 from meetdown.markdown import render_markdown, write_markdown
 from meetdown.notion import (
     NotionUploadConfig,
@@ -155,7 +159,7 @@ MEDIA_PANEL = "Media"
 RECOGNITION_PANEL = "Recognition"
 NOTION_PANEL = "Notion"
 ADVANCED_PANEL = "Advanced"
-ROOT_COMMANDS = frozenset({"defaults", "quickstart", "transcribe"})
+ROOT_COMMANDS = frozenset({"defaults", "models", "quickstart", "transcribe"})
 ROOT_OPTIONS = frozenset({"--help", "-h", "--version"})
 
 
@@ -163,6 +167,7 @@ class ProviderChoice(str, Enum):
     clova = PROVIDER_CLOVA
     openai = PROVIDER_OPENAI
     gemini = PROVIDER_GEMINI
+    local = PROVIDER_LOCAL
 
 
 class CompressionChoice(str, Enum):
@@ -332,6 +337,7 @@ def build_app(*, color: bool | None = None) -> typer.Typer:
     )(cli_command)
     app.command("quickstart", help=ui_text.QUICKSTART_COMMAND_HELP)(quickstart_command)
     app.command("defaults", help=ui_text.DEFAULTS_COMMAND_HELP)(defaults_command)
+    app.command("models", help=ui_text.MODELS_COMMAND_HELP)(models_command)
     return app
 
 
@@ -486,6 +492,21 @@ def _default_section(
     ]
 
 
+def _local_model_setting() -> str:
+    value = os.getenv(MEETDOWN_LOCAL_MODEL_ENV, "").strip()
+    if value:
+        return f"{value} ({MEETDOWN_LOCAL_MODEL_ENV})"
+    return ui_text.DEFAULTS_LOCAL_MODEL_AUTO
+
+
+def _local_extra_status() -> str:
+    return (
+        ui_text.OPTION_AVAILABLE
+        if local_dependencies_installed()
+        else ui_text.OPTION_NOT_INSTALLED
+    )
+
+
 def _notion_library_status() -> str:
     return (
         ui_text.OPTION_AVAILABLE
@@ -575,6 +596,8 @@ def _default_sections(args: CliOptions) -> list[DefaultsSection]:
                     OPENAI_DEFAULT_NO_DIARIZATION_MODEL,
                 ),
                 (PROVIDER_GEMINI, GEMINI_DEFAULT_MODEL),
+                (PROVIDER_LOCAL, _local_model_setting()),
+                (ui_text.DEFAULTS_LOCAL_EXTRA_LABEL, _local_extra_status()),
             ),
             _DEFAULT_SECTION_STYLES[ui_text.DEFAULTS_MODELS_SECTION],
         ),
@@ -770,6 +793,14 @@ def build_quickstart_renderable() -> Group:
         command(f"uvx {APP_NAME} meeting.m4a -o meeting.md --chunk-duration 10m"),
     )
     provider_table.add_row(
+        "Local",
+        "you want no API key; audio stays on this computer",
+        command(
+            f"{ui_text.local_install_command()} meeting.m4a -o meeting.md "
+            "--provider local"
+        ),
+    )
+    provider_table.add_row(
         "Notion",
         "you want the saved Markdown uploaded after transcription",
         command(
@@ -826,6 +857,10 @@ def build_quickstart_renderable() -> Group:
         "/recognizer/upload is optional in --api-url.",
     )
     notes.add_row(
+        "Local models",
+        f"Run {APP_NAME} models to compare best, light, and fast on this computer.",
+    )
+    notes.add_row(
         "More",
         f"Run {APP_NAME} defaults for current settings or {APP_NAME} transcribe --help for every option.",
     )
@@ -855,7 +890,9 @@ def print_quickstart(*, color: bool | None = None) -> None:
 def _api_key_placeholder(provider: str) -> str:
     for supported_provider in SUPPORTED_PROVIDERS:
         if provider == supported_provider:
-            return PROVIDER_API_KEY_PLACEHOLDERS[supported_provider]
+            return PROVIDER_API_KEY_PLACEHOLDERS.get(
+                supported_provider, GENERIC_API_KEY_PLACEHOLDER
+            )
     return GENERIC_API_KEY_PLACEHOLDER
 
 
@@ -865,9 +902,16 @@ def build_replay_command(
     provider_config: ProviderConfig,
     output_path: Path,
     chunk_duration: str | None = None,
+    model: str | None = None,
 ) -> str:
     effective_chunk_duration = chunk_duration or args.chunk_duration
-    parts: list[object] = ["uvx", APP_NAME]
+    local = provider_config.provider == PROVIDER_LOCAL
+    parts: list[object] = ["uvx"]
+    if local:
+        if sys.platform != "darwin":
+            parts.extend(["--torch-backend", "auto"])
+        parts.extend(["--from", f"{APP_NAME}[local]"])
+    parts.append(APP_NAME)
 
     if args.audio_path:
         parts.append(args.audio_path)
@@ -882,25 +926,27 @@ def build_replay_command(
     if provider_config.api_key:
         parts.extend(["--api-key", _api_key_placeholder(provider_config.provider)])
     if provider_config.provider != PROVIDER_CLOVA:
-        parts.extend(["--model", provider_display_model(provider_config)])
+        parts.extend(["--model", model or provider_display_model(provider_config)])
 
     parts.extend(["--language", provider_config.language])
-    parts.extend(["--compress", args.compress])
-    if args.chunk_format:
-        parts.extend(["--chunk-format", args.chunk_format])
-    if effective_chunk_duration:
-        parts.extend(["--chunk-duration", effective_chunk_duration])
+    if not local:
+        parts.extend(["--compress", args.compress])
+        if args.chunk_format:
+            parts.extend(["--chunk-format", args.chunk_format])
+        if effective_chunk_duration:
+            parts.extend(["--chunk-duration", effective_chunk_duration])
     if args.start:
         parts.extend(["--start", args.start])
     if args.end:
         parts.extend(["--end", args.end])
-    if provider_config.word_alignment:
+    if provider_config.word_alignment and not local:
         parts.append("--word-alignment")
     if not provider_config.diarization:
         parts.append("--no-diarization")
     if args.save_json:
         parts.extend(["--save-json", args.save_json])
-    parts.extend(["--timeout", _format_seconds(provider_config.timeout_seconds)])
+    if not local:
+        parts.extend(["--timeout", _format_seconds(provider_config.timeout_seconds)])
 
     return " ".join(quote_command_arg(part) for part in parts)
 
@@ -961,6 +1007,36 @@ def build_processing_options(
         ),
     }
     options.update(cost_estimate.processing_options())
+    return options
+
+
+def build_local_processing_options(
+    *,
+    args: CliOptions,
+    provider_config: ProviderConfig,
+    details: JsonObject,
+    output_path: Path,
+    cost_estimate: CostEstimate,
+) -> JsonObject:
+    """Processing options for a local run, with the model and device it used."""
+    options: JsonObject = {
+        "provider": provider_config.provider,
+        "provider_source": provider_config.provider_source,
+        "model": details.get("model_id"),
+        "language": provider_config.language,
+        "diarization": provider_config.diarization,
+        "preprocessing": ui_text.PREPROCESSING_LOCAL_DECODE,
+        "start": _option_or_default(args.start, ui_text.PROCESSING_START_OF_FILE),
+        "end": _option_or_default(args.end, ui_text.PROCESSING_END_OF_FILE),
+    }
+    options.update({key: value for key, value in details.items() if key != "model_id"})
+    options.update(cost_estimate.processing_options())
+    options[PROCESSING_REPLAY_COMMAND_KEY] = build_replay_command(
+        args=args,
+        provider_config=provider_config,
+        output_path=output_path,
+        model=str(details.get("model_alias") or provider_config.local_model),
+    )
     return options
 
 
@@ -1173,6 +1249,85 @@ def error_payload(exc: Exception) -> JsonObject:
     return payload
 
 
+def _run_api_transcription(
+    args: CliOptions,
+    resolved_config: ProviderConfig,
+    audio_path: Path,
+    output_path: Path,
+    *,
+    start_seconds: float,
+    end_seconds: float | None,
+) -> tuple[MediaRun, ChunkingChoice, float | None, CostEstimate]:
+    """Upload the media to an API provider, splitting it when it is too long."""
+    progress_err = args.json_output
+    request_durations_seconds: list[float] = []
+
+    def transcribe_request(path: str | Path) -> JsonObject:
+        if needs_request_duration(resolved_config):
+            try:
+                duration = probe_media_duration_seconds(path)
+            except ChunkingError:
+                pass
+            else:
+                request_durations_seconds.append(duration)
+        return transcribe_with_provider(path, resolved_config)
+
+    upload_format = choose_upload_format(args.compress, args.chunk_format)
+    chunking, media_duration = _plan_chunking(
+        args,
+        resolved_config,
+        audio_path,
+        upload_format=upload_format,
+        start_seconds=start_seconds,
+        end_seconds=end_seconds,
+    )
+
+    def run_media(choice: ChunkingChoice) -> MediaRun:
+        return _transcribe_media(
+            args,
+            str(audio_path),
+            upload_format=upload_format,
+            start_seconds=start_seconds,
+            end_seconds=end_seconds,
+            chunk_seconds=choice.seconds,
+            transcribe_request=transcribe_request,
+        )
+
+    try:
+        media_run = run_media(chunking)
+    except ProviderLimitError:
+        if chunking.seconds is not None or not args.auto_chunk:
+            raise
+        # The size or duration estimate missed; split once and try again.
+        label = format_duration_option(LIMIT_RETRY_CHUNK_SECONDS)
+        chunking = ChunkingChoice(
+            LIMIT_RETRY_CHUNK_SECONDS,
+            label,
+            CHUNKING_SOURCE_RETRY,
+            ui_text.LIMIT_RETRY_REASON,
+        )
+        request_durations_seconds.clear()
+        _echo(ui_text.retrying_with_chunks(label), err=progress_err)
+        media_run = run_media(chunking)
+
+    cost_estimate = estimate_transcription_cost(
+        resolved_config,
+        media_run.response,
+        request_durations_seconds=request_durations_seconds,
+    )
+    media_run.response["meetdown"] = build_processing_options(
+        args=args,
+        provider_config=resolved_config,
+        upload_format=media_run.upload_format,
+        preprocessing=media_run.preprocessing,
+        chunk_count=media_run.chunk_count,
+        output_path=output_path,
+        cost_estimate=cost_estimate,
+        chunking=chunking,
+    )
+    return media_run, chunking, media_duration, cost_estimate
+
+
 def execute_options(args: CliOptions) -> int:
     output_path = infer_output_path(args.audio_path, args.from_json, args.output)
     title = infer_title(args.audio_path, args.from_json, args.title)
@@ -1226,77 +1381,45 @@ def execute_options(args: CliOptions) -> int:
             clova_secret_key=args.legacy_secret_key,
         )
         provider_config = resolved_config
-        request_durations_seconds: list[float] = []
-
-        def transcribe_request(path: str | Path) -> JsonObject:
-            if needs_request_duration(resolved_config):
-                try:
-                    duration = probe_media_duration_seconds(path)
-                except ChunkingError:
-                    pass
-                else:
-                    request_durations_seconds.append(duration)
-            return transcribe_with_provider(path, resolved_config)
-
         start_seconds = parse_time_seconds(args.start) if args.start else 0
         end_seconds = parse_time_seconds(args.end) if args.end else None
         validate_time_range(start_seconds, end_seconds)
-        upload_format = choose_upload_format(args.compress, args.chunk_format)
-        chunking, media_duration = _plan_chunking(
-            args,
-            resolved_config,
-            audio_path,
-            upload_format=upload_format,
-            start_seconds=start_seconds,
-            end_seconds=end_seconds,
-        )
 
-        def run_media(choice: ChunkingChoice) -> MediaRun:
-            return _transcribe_media(
-                args,
-                str(audio_path),
-                upload_format=upload_format,
+        if resolved_config.provider == PROVIDER_LOCAL:
+            if args.chunk_duration:
+                raise ValueError(ui_text.LOCAL_CHUNKING_NOT_SUPPORTED)
+            media_duration, _selected_duration = _selected_media_duration(
+                audio_path, start_seconds, end_seconds
+            )
+            local_run = run_local_transcription(
+                audio_path,
+                resolved_config,
                 start_seconds=start_seconds,
                 end_seconds=end_seconds,
-                chunk_seconds=choice.seconds,
-                transcribe_request=transcribe_request,
+                progress=lambda message: _echo(message, err=progress_err),
             )
-
-        try:
-            media_run = run_media(chunking)
-        except ProviderLimitError:
-            if chunking.seconds is not None or not args.auto_chunk:
-                raise
-            # The size or duration estimate missed; split once and try again.
-            label = format_duration_option(LIMIT_RETRY_CHUNK_SECONDS)
-            chunking = ChunkingChoice(
-                LIMIT_RETRY_CHUNK_SECONDS,
-                label,
-                CHUNKING_SOURCE_RETRY,
-                ui_text.LIMIT_RETRY_REASON,
+            response = local_run.response
+            preprocessing = ui_text.PREPROCESSING_LOCAL_DECODE
+            cost_estimate = estimate_transcription_cost(resolved_config, response)
+            response["meetdown"] = build_local_processing_options(
+                args=args,
+                provider_config=resolved_config,
+                details=local_run.details,
+                output_path=output_path,
+                cost_estimate=cost_estimate,
             )
-            request_durations_seconds.clear()
-            _echo(ui_text.retrying_with_chunks(label), err=progress_err)
-            media_run = run_media(chunking)
-
-        response = media_run.response
-        preprocessing = media_run.preprocessing
-        chunk_count = media_run.chunk_count
-        cost_estimate = estimate_transcription_cost(
-            resolved_config,
-            response,
-            request_durations_seconds=request_durations_seconds,
-        )
-        response["meetdown"] = build_processing_options(
-            args=args,
-            provider_config=resolved_config,
-            upload_format=media_run.upload_format,
-            preprocessing=media_run.preprocessing,
-            chunk_count=media_run.chunk_count,
-            output_path=output_path,
-            cost_estimate=cost_estimate,
-            chunking=chunking,
-        )
+        else:
+            media_run, chunking, media_duration, cost_estimate = _run_api_transcription(
+                args,
+                resolved_config,
+                audio_path,
+                output_path,
+                start_seconds=start_seconds,
+                end_seconds=end_seconds,
+            )
+            response = media_run.response
+            preprocessing = media_run.preprocessing
+            chunk_count = media_run.chunk_count
         quality = assess_transcript(response, resolved_config.language)
         response["quality"] = quality.to_json()
         _echo(
@@ -1396,6 +1519,7 @@ def build_run_summary(
             provider_config.provider_source if provider_config is not None else None
         ),
         "model": processing.get("model"),
+        "local": _local_summary(processing),
         "language": processing.get("language"),
         "diarization": processing.get("diarization"),
         "media_duration_seconds": (
@@ -1419,6 +1543,21 @@ def build_run_summary(
         "warnings": list(warnings),
         "notion": notion,
     }
+
+
+def _local_summary(processing: JsonObject) -> JsonObject | None:
+    if processing.get("provider") != PROVIDER_LOCAL:
+        return None
+    keys = (
+        "model_alias",
+        "model_choice",
+        "model_revision",
+        "device",
+        "dtype",
+        "speakers",
+        "processing_seconds",
+    )
+    return {key: processing.get(key) for key in keys}
 
 
 def _cli_options_from_values(
@@ -1715,6 +1854,114 @@ def quickstart_command() -> None:
 
 def defaults_command() -> None:
     print_defaults()
+
+
+def _minutes_cell(value: object) -> str:
+    if isinstance(value, int | float):
+        return ui_text.minutes_text(float(value))
+    return ui_text.MODELS_NOT_MEASURED
+
+
+def build_models_renderable(overview: JsonObject) -> Group:
+    """Rich view of ``meetdown models``."""
+    auto = as_json_object(overview.get("auto")) or {}
+    hardware = as_json_object(overview.get("hardware")) or {}
+    diarization = as_json_object(overview.get("diarization_model")) or {}
+    auto_alias = auto.get("alias")
+
+    table = Table(box=box.ROUNDED, border_style="cyan", header_style="bold cyan")
+    table.add_column("--model", style="bold green", no_wrap=True)
+    table.add_column("Model", no_wrap=True)
+    table.add_column("Download", justify="right", no_wrap=True)
+    table.add_column("Memory", no_wrap=True)
+    table.add_column("1 h of audio here", justify="right")
+    table.add_column("vs CLOVA", justify="right", no_wrap=True)
+    table.add_column("Downloaded", no_wrap=True)
+    table.add_column("Notes")
+    for item in as_object_list(overview.get("models")) or []:
+        row = as_json_object(item) or {}
+        alias = str(row.get("alias"))
+        table.add_row(
+            alias + (" (auto)" if alias == auto_alias else ""),
+            f"{row.get('label')}\n[dim]{row.get('model_id')}[/dim]",
+            f"{row.get('download_gb')} GB",
+            f"GPU {row.get('gpu_memory_gb')} GB\nor RAM {row.get('ram_gb')} GB",
+            _minutes_cell(row.get("minutes_per_audio_hour_here")),
+            f"{float(str(row.get('meeting_difference_vs_clova'))):.0%}",
+            ui_text.OPTION_TRUE if row.get("downloaded") else ui_text.OPTION_FALSE,
+            str(row.get("summary")),
+        )
+
+    facts = Table.grid(padding=(0, 2))
+    facts.add_column(style="bold yellow", no_wrap=True)
+    facts.add_column()
+    device = str(hardware.get("description"))
+    if not hardware.get("detected_with_torch"):
+        device += ui_text.MODELS_PREDICTED_SUFFIX
+    default_text = str(overview.get("default"))
+    if overview.get("default_source") == "environment":
+        default_text += f" ({MEETDOWN_LOCAL_MODEL_ENV})"
+    install = str(overview.get("install_command"))
+    rows: list[tuple[str, str]] = [
+        ("Device", device),
+        ("auto picks", f"{auto_alias}: {auto.get('reason')}"),
+        ("Default", str(overview.get("default_error") or default_text)),
+        (
+            "Speakers",
+            ui_text.models_diarization_row(
+                str(diarization.get("model_id")),
+                float(str(diarization.get("download_gb"))),
+                bool(diarization.get("downloaded")),
+            ),
+        ),
+        ("Cache", str(overview.get("cache_dir"))),
+    ]
+    if overview.get("local_extra_installed"):
+        rows.append(("Run", f"{install} meeting.m4a --provider local --model <alias>"))
+    else:
+        missing = [
+            str(name)
+            for name in as_object_list(overview.get("missing_dependencies")) or []
+        ]
+        rows.append(("Local extra", ui_text.models_extra_missing(missing)))
+        rows.append(("Run", f"{install} meeting.m4a --provider local"))
+    for label, value in rows:
+        # Text() keeps "meetdown[local]" from being read as Rich markup.
+        facts.add_row(label, Text(value))
+    for note in as_object_list(hardware.get("notes")) or []:
+        facts.add_row("Warning", Text(str(note), style="yellow"))
+
+    return Group(
+        Panel(
+            ui_text.MODELS_SUMMARY,
+            title=Text(ui_text.MODELS_TITLE, style="bold cyan"),
+            border_style="cyan",
+            box=box.ROUNDED,
+            padding=(1, 2),
+        ),
+        table,
+        Text(ui_text.MODELS_DIFFERENCE_NOTE, style="dim"),
+        Panel(facts, title="This computer", border_style="yellow", box=box.ROUNDED),
+    )
+
+
+def models_command(
+    json_output: Annotated[
+        bool, typer.Option("--json", help=ui_text.ARG_MODELS_JSON_HELP)
+    ] = False,
+) -> None:
+    try:
+        overview = local_models_overview()
+    except ValueError as exc:
+        if json_output:
+            typer.echo(json_output_text(error_payload(exc)))
+        else:
+            _echo(f"{APP_NAME}: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    if json_output:
+        typer.echo(json_output_text(overview))
+        return
+    _rich_console().print(build_models_renderable(overview))
 
 
 def _route_args(argv: list[str]) -> list[str]:
