@@ -18,6 +18,11 @@ Run it directly with `uvx`; cloning this repository is not required:
 uvx meetdown meeting.m4a -o meeting.md --api-url "https://your.invoke.url" --api-key "your-secret-key"
 ```
 
+Recordings copied from a Mac or an iPhone often store Korean file names in a
+decomposed Unicode form that looks the same but does not match a typed name.
+meetdown finds such files anyway, and names the transcript after the name you
+typed.
+
 Use the optional Notion extra when you want meetdown to upload the saved
 Markdown file to Notion:
 
@@ -82,6 +87,8 @@ markdown = render_markdown(
 write_markdown("meeting.md", markdown)
 ```
 
+Pass `provider="local", model="best"` to transcribe on this computer; the
+response then carries the model and device details under `local_run`.
 `transcribe_file` uses the same provider resolution rules as the CLI. For more
 control, import `resolve_provider_config` and `transcribe_with_provider` from
 `meetdown` and keep the provider config in your own application code.
@@ -153,6 +160,89 @@ OpenAI defaults to a diarization-capable transcription model when diarization is
 enabled, and to a smaller transcription model when `--no-diarization` is used.
 Gemini uses inline audio requests, so larger files are split automatically.
 
+## Local models (no API key)
+
+`--provider local` transcribes on your computer with open models, so the audio
+never leaves it. It needs the optional `local` extra. On Windows and Linux,
+`--torch-backend auto` makes uv install the CUDA build of PyTorch when an NVIDIA
+GPU is present:
+
+```powershell
+uvx --torch-backend auto --from "meetdown[local]" meetdown meeting.m4a -o meeting.md --provider local
+```
+
+On a Mac with Apple Silicon, leave out `--torch-backend auto`:
+
+```bash
+uvx --from "meetdown[local]" meetdown meeting.m4a -o meeting.md --provider local
+```
+
+Pick a model by purpose with `--model`, so you never type a model name. Without
+`--model`, `auto` picks one for the hardware:
+
+| `--model` | Model | Download | Memory | 1 h of audio: GPU / 16-core CPU | vs CLOVA |
+| --- | --- | --- | --- | --- | --- |
+| `best` | Qwen3-ASR-1.7B | 4.1 GB | 6 GB GPU or 9 GB RAM | about 2 min / 27 min | 27% |
+| `light` | Qwen3-ASR-0.6B | 1.6 GB | 3.7 GB GPU or 4 GB RAM | about 1 min / 16 min | 31% |
+| `fast` | Nemotron 3.5 ASR 0.6B | 2.6 GB | 2.7 GB GPU or 3.4 GB RAM | under 1 min / 5 min | 40% |
+
+"vs CLOVA" is the character difference from a CLOVA Speech transcript of a
+30-minute Korean meeting; lower is closer, and CLOVA itself makes mistakes too.
+GPU times were measured on an RTX 5070 Ti and CPU times on a 16-core Ryzen 9
+9950X; a 4-core laptop takes about four times as long. `light` may write long
+English passages in Korean, and `fast` skips some speech, so use it for drafts.
+All three find speaker turns with Nemotron-3-Diarization (0.4 GB), which tells
+apart up to 8 speakers.
+
+`auto` picks:
+
+- `best` on an NVIDIA GPU with at least 6 GB of memory, or on an Apple Silicon
+  Mac with at least 16 GB of memory.
+- `light` on smaller GPUs and Macs, and on computers without a supported GPU.
+  Pass `--model best` there when accuracy matters more than time.
+- `fast` on computers with less than 6 GB of memory.
+
+meetdown prints the model it chose and why, and records the model ID, its
+revision, the device, and timings in the Markdown processing options. To set a
+default for one computer, such as a slower laptop, set `MEETDOWN_LOCAL_MODEL`:
+
+```powershell
+$env:MEETDOWN_LOCAL_MODEL="light"
+```
+
+Run `meetdown models` to compare the models on this computer: what `auto`
+picks, the expected time per hour of audio, and which models are downloaded.
+`meetdown models --json` prints the same information for scripts.
+
+```powershell
+uvx --torch-backend auto --from "meetdown[local]" meetdown models
+```
+
+Models download once into the Hugging Face cache at pinned revisions, and later
+runs work offline. `--model` also accepts a Hugging Face model ID or a local
+folder holding a Qwen3-ASR or Nemotron 3.5 ASR checkpoint in transformers
+format, which is useful for trying a fine-tuned model.
+
+Notes on local runs:
+
+- When no API provider is configured and the `local` extra is installed,
+  meetdown uses local models without `--provider local`. Set
+  `MEETDOWN_PROVIDER=local` to prefer them even when API keys are configured.
+- `--language` names the main language. Speech windows detected as another
+  language, other than English, are transcribed again in the main language,
+  which fixes short or mumbled windows written in the wrong script. With the
+  default `auto`, the main language is the one spoken the most.
+- `--start` and `--end` work as usual. `--chunk-duration` is not used, because
+  local runs have no request limit.
+- If meetdown warns that PyTorch has no CUDA support even though the computer
+  has an NVIDIA GPU, run it with `--torch-backend auto` as shown above.
+- `MEETDOWN_LOCAL_DEVICE` overrides the device: `cpu`, `cuda`, `cuda:1`, or `mps`.
+- Apple Silicon Macs run the models on the GPU through PyTorch's MPS backend;
+  their speed has not been measured yet. Intel Macs are not supported because
+  current PyTorch releases no longer ship builds for them.
+- Licenses: Qwen3-ASR is Apache-2.0, and the NVIDIA Nemotron models are under
+  OpenMDW-1.1.
+
 ## Chunk long recordings
 
 meetdown checks the selected media length before uploading. When it would come
@@ -214,7 +304,7 @@ with the provider, model, language, compression, chunking, range, timeout settin
 API cost, and a replay command for the run. The CLI prints the same cost estimate. OpenAI estimates use
 provider-reported token usage when available and otherwise use the published estimated
 per-minute rate. Gemini estimates use provider-reported modality token usage for the standard
-paid tier. CLOVA estimates include base speech recognition at 5 KRW per 15-second request unit;
+paid tier. Local runs report $0 because no API is called. CLOVA estimates include base speech recognition at 5 KRW per 15-second request unit;
 speaker diarization and other optional feature charges are not included.
 
 Rates are maintained as dated list prices, with the pricing date and source saved alongside the
@@ -251,12 +341,15 @@ uvx meetdown meeting.m4a -o meeting.md --language ko-KR --json
 ```
 
 The summary includes the provider and how it was chosen (`option`,
-`environment`, or `credentials`), the media duration, chunking (`option`, `auto`,
+`environment`, `credentials`, or `installed` when local models were used because
+no API provider is configured), the local model and device for local runs, the
+media duration, chunking (`option`, `auto`,
 or `retry`), segment counts, the cost estimate, the quality report, and warnings.
 Failures print `{"status": "error", "code": ..., "message": ...}` and exit with
 code 1. Codes include `provider_ambiguous` (with `candidates`),
 `provider_not_configured`, `provider_invalid_default`,
-`provider_credentials_missing`, `provider_limit`, `provider_error`,
+`provider_credentials_missing`, `provider_dependency_missing` (the `local`
+extra is not installed), `provider_limit`, `provider_error`,
 `media_error`, `input_not_found`, `notion_error`, and `invalid_option`.
 
 When a provider returns unnamed speakers, meetdown writes speaker placeholders

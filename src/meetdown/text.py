@@ -1,3 +1,4 @@
+import sys
 from collections.abc import Iterable
 
 from meetdown.constants import (
@@ -7,6 +8,8 @@ from meetdown.constants import (
     GEMINI_API_KEY_ENV,
     GOOGLE_API_KEY_ENV,
     LANGUAGE_AUTO,
+    MEETDOWN_LOCAL_DEVICE_ENV,
+    MEETDOWN_LOCAL_MODEL_ENV,
     MEETDOWN_PROVIDER_ENV,
     NOTION_PARENT_PAGE_ID_ENV,
     NOTION_TOKEN_ENV,
@@ -16,8 +19,10 @@ from meetdown.constants import (
 HELP_DESCRIPTION = """\
 Turn a meeting recording into a Markdown transcript.
 
-meetdown can use CLOVA Speech, OpenAI, or Gemini. When --provider is omitted,
-it uses MEETDOWN_PROVIDER, or the only provider with configured credentials.
+meetdown can use CLOVA Speech, OpenAI, Gemini, or open models on this computer
+(--provider local). When --provider is omitted, it uses MEETDOWN_PROVIDER, or the
+only provider with configured credentials, or local models when the local extra
+is installed and no API provider is configured.
 Common inputs include m4a, mp3, wav, flac, and mp4 files.
 meetdown extracts audio and prepares a provider-friendly upload copy before transcription,
 and splits long recordings automatically when they exceed a provider's request limit.
@@ -28,15 +33,19 @@ ARG_AUDIO_PATH_HELP = (
 )
 ARG_PROVIDER_GROUP = "provider and credentials"
 ARG_PROVIDER_HELP = (
-    f"Speech provider to use. Defaults to {MEETDOWN_PROVIDER_ENV}, then to the only "
-    "provider with configured credentials."
+    f"Speech provider to use; local runs open models on this computer. Defaults to "
+    f"{MEETDOWN_PROVIDER_ENV}, then to the only provider with configured credentials."
 )
 ARG_API_KEY_HELP = "Generic provider API key. Uses provider-specific environment variables when omitted."
 ARG_API_URL_HELP = (
     "Provider API URL. For CLOVA, use the CLOVA Speech Invoke URL; "
     "/recognizer/upload is optional."
 )
-ARG_MODEL_HELP = "Provider model override. Used by OpenAI and Gemini only."
+ARG_MODEL_HELP = (
+    "Model to use. For --provider local: best, light, fast, auto (default), or a "
+    "Hugging Face model ID; run 'meetdown models' to compare. OpenAI and Gemini take "
+    "their own model names; CLOVA does not take --model."
+)
 ARG_OUTPUT_GROUP = "output"
 ARG_OUTPUT_HELP = "Markdown output path."
 ARG_TITLE_HELP = "Markdown document title."
@@ -83,6 +92,16 @@ ARG_VERSION_HELP = "Show version and exit."
 TRANSCRIBE_COMMAND_HELP = "Transcribe audio or normalized provider JSON to Markdown."
 QUICKSTART_COMMAND_HELP = "Show focused examples for common meetdown workflows."
 DEFAULTS_COMMAND_HELP = "Show current provider, media, output, and Notion defaults."
+MODELS_COMMAND_HELP = (
+    "Compare local speech models and show which one auto picks on this computer."
+)
+ARG_MODELS_JSON_HELP = "Print the comparison as JSON."
+MODELS_TITLE = "Local models"
+MODELS_SUMMARY = (
+    "Transcribe on this computer with --provider local; audio never leaves it. "
+    "Each model downloads once from Hugging Face. Times are rough and include "
+    "speaker detection."
+)
 HELP_EPILOG_SHORT = "Run 'meetdown quickstart' for examples or 'meetdown defaults' for current settings."
 QUICKSTART_TITLE = "Quickstart"
 QUICKSTART_SUMMARY = (
@@ -123,6 +142,7 @@ PREPROCESSING_SOURCE_FILE = "source file"
 PREPROCESSING_CHUNKED = "chunked"
 PREPROCESSING_SELECTED_RANGE = "selected range"
 PREPROCESSING_COMPRESSED_UPLOAD = "compressed upload"
+PREPROCESSING_LOCAL_DECODE = "decoded locally to 16 kHz mono"
 
 
 def comma_list(values: Iterable[str]) -> str:
@@ -130,7 +150,7 @@ def comma_list(values: Iterable[str]) -> str:
 
 
 def provider_must_be_supported() -> str:
-    return "provider must be one of: clova, openai, gemini"
+    return "provider must be one of: clova, openai, gemini, local"
 
 
 def provider_is_ambiguous(configured: Iterable[str]) -> str:
@@ -143,7 +163,8 @@ def provider_is_ambiguous(configured: Iterable[str]) -> str:
 
 def default_provider_must_be_supported(value: str) -> str:
     return (
-        f"{MEETDOWN_PROVIDER_ENV} must be one of: clova, openai, gemini (got {value!r})"
+        f"{MEETDOWN_PROVIDER_ENV} must be one of: clova, openai, gemini, local "
+        f"(got {value!r})"
     )
 
 
@@ -157,7 +178,9 @@ def provider_generic_key_is_ambiguous() -> str:
 def provider_could_not_be_inferred() -> str:
     return (
         f"provider could not be inferred. Pass --provider, set {MEETDOWN_PROVIDER_ENV}, "
-        f"or set exactly one of {comma_list(AUTO_DETECT_API_KEY_ENV_NAMES)}."
+        f"or set exactly one of {comma_list(AUTO_DETECT_API_KEY_ENV_NAMES)}. "
+        "To transcribe on this computer without an API key, run "
+        f"'{local_install_command()} <audio> --provider local'."
     )
 
 
@@ -494,3 +517,190 @@ def gemini_transcription_prompt(language: str, diarization: bool) -> str:
         "Use seconds for start and end. "
         f"{language_instruction} {speaker_instruction}"
     )
+
+
+def local_install_command() -> str:
+    """The uvx prefix that installs the local extra with a GPU build of PyTorch."""
+    backend = "" if sys.platform == "darwin" else "--torch-backend auto "
+    return f'uvx {backend}--from "meetdown[local]" meetdown'
+
+
+def local_extra_missing(missing: Iterable[str]) -> str:
+    return (
+        "--provider local needs the optional local extra "
+        f"(missing: {comma_list(missing)}). Run '{local_install_command()} ...' or "
+        "install with 'uv pip install \"meetdown[local]\"'."
+    )
+
+
+def local_model_unknown(value: str) -> str:
+    return (
+        f"unknown local model {value!r}. Use best, light, fast, auto, or a Hugging "
+        "Face model ID such as Qwen/Qwen3-ASR-1.7B-hf. Run 'meetdown models' to "
+        "compare them."
+    )
+
+
+def local_model_env_unknown(value: str) -> str:
+    return (
+        f"{MEETDOWN_LOCAL_MODEL_ENV} must be best, light, fast, auto, or a Hugging "
+        f"Face model ID (got {value!r})"
+    )
+
+
+def local_model_reason(requested: str, source: str) -> str:
+    if source == "environment":
+        return f"chosen with {MEETDOWN_LOCAL_MODEL_ENV}={requested}"
+    return f"chosen with --model {requested}"
+
+
+def auto_choice_reason(why: str) -> str:
+    return f"chosen by auto because {why}"
+
+
+AUTO_REASON_GPU = "this GPU has enough memory for it"
+AUTO_REASON_SMALL_MAC = "this Mac has less than 16 GB of memory"
+AUTO_REASON_LOW_MEMORY = "this computer has less than 6 GB of memory"
+AUTO_REASON_CPU = (
+    "no supported GPU was found; --model best is more accurate but about twice as slow"
+)
+
+
+def auto_reason_small_gpu(minimum_gb: float) -> str:
+    return f"this GPU has less than {minimum_gb:g} GB of memory"
+
+
+def local_device_unavailable(device: str) -> str:
+    return (
+        f"{MEETDOWN_LOCAL_DEVICE_ENV}={device}, but the installed PyTorch cannot use "
+        "that device"
+    )
+
+
+def local_device_unknown(device: str) -> str:
+    return f"{MEETDOWN_LOCAL_DEVICE_ENV} must be cpu, cuda, cuda:N, or mps (got {device!r})"
+
+
+def local_cuda_torch_missing(gpu_name: str) -> str:
+    return (
+        f"found {gpu_name}, but the installed PyTorch has no CUDA support, so local "
+        "models run on the CPU, which is much slower. Run meetdown with "
+        f"'{local_install_command()} ...' to get the CUDA build of PyTorch."
+    )
+
+
+def local_model_selected(alias: str, label: str, hardware: str, reason: str) -> str:
+    return f"Local model: {alias} ({label}) on {hardware}, {reason}."
+
+
+def minutes_text(minutes: float) -> str:
+    if minutes < 1:
+        return "under a minute"
+    return f"about {minutes:.0f} min"
+
+
+def local_estimate(audio_minutes: float, minutes: float) -> str:
+    return (
+        f"The selected audio is {audio_minutes:.0f} min long; expect "
+        f"{minutes_text(minutes)} of processing on this hardware."
+    )
+
+
+def local_downloading(repo_id: str, size_gb: float) -> str:
+    return (
+        f"Downloading {repo_id} ({size_gb:.1f} GB) to the Hugging Face cache. "
+        "This happens once per model."
+    )
+
+
+def local_downloading_custom(model_id: str) -> str:
+    return f"Checking {model_id} in the Hugging Face cache and downloading what is missing."
+
+
+def local_download_failed(repo_id: str, error: object) -> str:
+    return (
+        f"could not download {repo_id}: {error}. Check the network connection; once "
+        "a model is downloaded, local runs work offline."
+    )
+
+
+def local_finding_speakers(repo_id: str) -> str:
+    return f"Finding speakers with {repo_id}..."
+
+
+def local_diarization_progress(percent: int) -> str:
+    return f"Finding speakers: {percent}%"
+
+
+def local_transcribing(windows: int, label: str) -> str:
+    return f"Transcribing {windows} speech windows with {label}..."
+
+
+def local_recognition_progress(percent: int) -> str:
+    return f"Transcribing: {percent}%"
+
+
+def local_language_retry(count: int, language: str) -> str:
+    return (
+        f"Transcribing {_count(count, 'window')} again as {language!r}; detected as "
+        "another language."
+    )
+
+
+def local_finished(seconds: float, segments: int, speakers: int | None) -> str:
+    minutes, rest = divmod(int(round(seconds)), 60)
+    took = f"{minutes} min {rest} s" if minutes else f"{rest} s"
+    found = f", {_count(speakers, 'speaker')}" if speakers is not None else ""
+    return f"Local transcription took {took}: {_count(segments, 'segment')}{found}."
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
+def local_speech_detection_only(repo_id: str) -> str:
+    return f"{repo_id} (speech detection only)"
+
+
+def local_model_unsupported(path: str, model_type: str) -> str:
+    return (
+        f"{path} is not a supported local speech model (model_type {model_type!r}). "
+        "Use a Qwen3-ASR or Nemotron 3.5 ASR checkpoint in transformers format."
+    )
+
+
+def local_out_of_memory(hardware: str) -> str:
+    return (
+        f"the local model ran out of memory on {hardware}, even one window at a "
+        f"time. Try --model light or --model fast, or set {MEETDOWN_LOCAL_DEVICE_ENV}=cpu."
+    )
+
+
+def local_language_unsupported(language: str, label: str) -> str:
+    return f"--language {language} is not supported by {label}; use auto or another language"
+
+
+LOCAL_NO_AUDIO = "ffmpeg decoded no audio samples from the selected range"
+LOCAL_CHUNKING_NOT_SUPPORTED = (
+    "--chunk-duration is not used with --provider local; local runs read the whole "
+    "recording because there is no request limit"
+)
+
+
+DEFAULTS_LOCAL_MODEL_AUTO = "auto (best, light, or fast for this computer)"
+DEFAULTS_LOCAL_EXTRA_LABEL = "local extra"
+MODELS_NOT_MEASURED = "not measured yet"
+MODELS_PREDICTED_SUFFIX = " (predicted; PyTorch is not installed)"
+MODELS_DIFFERENCE_NOTE = (
+    "vs CLOVA: character difference from a CLOVA Speech transcript of a 30-minute "
+    "Korean meeting; lower is closer. CLOVA itself is not error-free."
+)
+
+
+def models_diarization_row(model_id: str, size_gb: float, downloaded: bool) -> str:
+    state = "downloaded" if downloaded else "downloads on first run"
+    return f"{model_id} ({size_gb:.1f} GB, used by every model; {state})"
+
+
+def models_extra_missing(missing: Iterable[str]) -> str:
+    return f"not installed (missing: {comma_list(missing)})"

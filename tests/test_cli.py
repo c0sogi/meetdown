@@ -140,7 +140,8 @@ def test_transcribe_help_includes_provider_and_notion_options() -> None:
         build_app(color=False), ["transcribe", "--help"], prog_name="meetdown"
     )
     help_text = result.stdout
-    compact_help = re.sub(r"\s+", " ", help_text)
+    # Rich wraps option help inside a box, so drop the border before matching phrases.
+    compact_help = re.sub(r"\s+", " ", re.sub(r"[─-╿]", " ", help_text))
 
     assert result.exit_code == 0
     assert "Usage: meetdown transcribe" in help_text

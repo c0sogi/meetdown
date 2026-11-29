@@ -9,6 +9,7 @@ from meetdown.constants import (
     OPENAI_DEFAULT_NO_DIARIZATION_MODEL,
     PROVIDER_CLOVA,
     PROVIDER_GEMINI,
+    PROVIDER_LOCAL,
     PROVIDER_OPENAI,
     PROVIDER_USAGES_KEY,
 )
@@ -21,6 +22,7 @@ PRICING_AS_OF = "2026-08-30"
 OPENAI_PRICING_SOURCE = "https://developers.openai.com/api/docs/pricing"
 GEMINI_PRICING_SOURCE = "https://ai.google.dev/gemini-api/docs/pricing"
 CLOVA_PRICING_SOURCE = "https://www.ncloud.com/product/aiService/clovaSpeech"
+LOCAL_PRICING_SOURCE = "not applicable (runs on this computer)"
 
 _ONE_MILLION = Decimal(1_000_000)
 _SECONDS_PER_MINUTE = Decimal(60)
@@ -51,6 +53,7 @@ _COMMON_NOTE = (
     "Provider list-price estimate; excludes free-tier allowances, credits, taxes, "
     "and account-specific adjustments."
 )
+_LOCAL_NOTE = "No API charges; electricity and hardware costs are not included."
 _CLOVA_NOTE = (
     "CLOVA base speech recognition only; excludes free-tier allowances, VAT, and "
     "optional feature charges such as speaker diarization."
@@ -87,10 +90,11 @@ class CostEstimate:
         options: JsonObject = {
             "estimated_cost": self.display_amount(),
             "estimate_basis": self.basis,
-            "pricing_as_of": PRICING_AS_OF,
-            "pricing_source": self.pricing_source,
-            "pricing_note": self.note,
         }
+        if self.pricing_source != LOCAL_PRICING_SOURCE:
+            options["pricing_as_of"] = PRICING_AS_OF
+        options["pricing_source"] = self.pricing_source
+        options["pricing_note"] = self.note
         if self.input_tokens is not None:
             options["input_tokens"] = self.input_tokens
         if self.output_tokens is not None:
@@ -117,6 +121,14 @@ def estimate_transcription_cost(
     request_durations_seconds: list[float] | None = None,
 ) -> CostEstimate:
     durations = request_durations_seconds or []
+    if config.provider == PROVIDER_LOCAL:
+        return CostEstimate(
+            amount=Decimal(0),
+            currency="USD",
+            basis="Local model on this computer",
+            pricing_source=LOCAL_PRICING_SOURCE,
+            note=_LOCAL_NOTE,
+        )
     if config.provider == PROVIDER_OPENAI:
         return _estimate_openai(config, response, durations)
     if config.provider == PROVIDER_GEMINI:

@@ -1,7 +1,8 @@
 from typing import Final, Literal
 
-ProviderName = Literal["clova", "openai", "gemini"]
-ProviderSource = Literal["option", "environment", "credentials"]
+ProviderName = Literal["clova", "openai", "gemini", "local"]
+# "installed": no API provider was configured, so the installed local extra was used.
+ProviderSource = Literal["option", "environment", "credentials", "installed"]
 NotionDuplicateStrategy = Literal[
     "ask", "timestamp", "counter", "create_anyway", "skip"
 ]
@@ -20,11 +21,14 @@ TEMP_DIR_PREFIX: Final = "meetdown-"
 PROVIDER_CLOVA: Final[ProviderName] = "clova"
 PROVIDER_OPENAI: Final[ProviderName] = "openai"
 PROVIDER_GEMINI: Final[ProviderName] = "gemini"
+PROVIDER_LOCAL: Final[ProviderName] = "local"
 SUPPORTED_PROVIDERS: Final[tuple[ProviderName, ...]] = (
     PROVIDER_CLOVA,
     PROVIDER_OPENAI,
     PROVIDER_GEMINI,
+    PROVIDER_LOCAL,
 )
+LOCAL_MODEL_AUTO: Final = "auto"
 
 CLOVA_MODEL_DESCRIPTION: Final = (
     "CLOVA Speech domain model (not configurable by --model)"
@@ -60,6 +64,8 @@ GOOGLE_API_URL_ENV: Final = "GOOGLE_API_URL"
 MEETDOWN_API_KEY_ENV: Final = "MEETDOWN_API_KEY"
 MEETDOWN_API_URL_ENV: Final = "MEETDOWN_API_URL"
 MEETDOWN_PROVIDER_ENV: Final = "MEETDOWN_PROVIDER"
+MEETDOWN_LOCAL_MODEL_ENV: Final = "MEETDOWN_LOCAL_MODEL"
+MEETDOWN_LOCAL_DEVICE_ENV: Final = "MEETDOWN_LOCAL_DEVICE"
 NOTION_TOKEN_ENV: Final = "NOTION_TOKEN"
 NOTION_PARENT_PAGE_ID_ENV: Final = "NOTION_PARENT_PAGE_ID"
 PROVIDER_ENV_NAMES: Final[tuple[str, ...]] = (
@@ -75,6 +81,8 @@ PROVIDER_ENV_NAMES: Final[tuple[str, ...]] = (
     MEETDOWN_API_KEY_ENV,
     MEETDOWN_API_URL_ENV,
     MEETDOWN_PROVIDER_ENV,
+    MEETDOWN_LOCAL_MODEL_ENV,
+    MEETDOWN_LOCAL_DEVICE_ENV,
 )
 
 CLOVA_AUTO_DETECT_API_KEY_ENV_NAMES: Final = (CLOVA_SPEECH_SECRET_KEY_ENV,)
@@ -145,6 +153,7 @@ ERROR_PROVIDER_AMBIGUOUS: Final = "provider_ambiguous"
 ERROR_PROVIDER_NOT_CONFIGURED: Final = "provider_not_configured"
 ERROR_PROVIDER_INVALID_DEFAULT: Final = "provider_invalid_default"
 ERROR_PROVIDER_CREDENTIALS_MISSING: Final = "provider_credentials_missing"
+ERROR_PROVIDER_DEPENDENCY_MISSING: Final = "provider_dependency_missing"
 ERROR_PROVIDER_LIMIT: Final = "provider_limit"
 ERROR_PROVIDER_FAILED: Final = "provider_error"
 ERROR_MEDIA: Final = "media_error"

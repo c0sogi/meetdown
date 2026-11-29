@@ -1,6 +1,6 @@
 [project]
 name = "meetdown"
-version = "0.4.0"
+version = "0.5.0"
 description = "Generate Markdown meeting transcripts from speech-to-text JSON."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -15,6 +15,14 @@ dependencies = [
 
 [project.optional-dependencies]
 notion = ["notionit>=0.2.0"]
+# Speech models on this computer. On Windows and Linux, install PyTorch's CUDA
+# build with `uvx --torch-backend auto --from "meetdown[local]" meetdown ...`.
+local = [
+    "huggingface-hub>=1.0",
+    "numpy>=2.0",
+    "torch>=2.6",
+    "transformers>=5.24.1",
+]
 
 [project.scripts]
 meetdown = "meetdown.cli:main"
