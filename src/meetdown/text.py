@@ -1,3 +1,4 @@
+import platform
 import sys
 from collections.abc import Iterable
 
@@ -5,6 +6,7 @@ from meetdown.constants import (
     AUTO_DETECT_API_KEY_ENV_NAMES,
     CLOVA_SPEECH_INVOKE_URL_ENV,
     CLOVA_SPEECH_SECRET_KEY_ENV,
+    CRISPASR_VULKAN_INDEX,
     GEMINI_API_KEY_ENV,
     GOOGLE_API_KEY_ENV,
     LANGUAGE_AUTO,
@@ -519,10 +521,23 @@ def gemini_transcription_prompt(language: str, diarization: bool) -> str:
     )
 
 
+def engine_gpu_index() -> str | None:
+    """CrispASR's Vulkan package index where it has builds for this platform.
+
+    Windows x64 and Linux x86_64 get the Vulkan build from it; macOS gets the
+    Metal build and other platforms the CPU build from PyPI.
+    """
+    machine = platform.machine().lower()
+    if sys.platform in ("win32", "linux") and machine in ("amd64", "x86_64"):
+        return CRISPASR_VULKAN_INDEX
+    return None
+
+
 def local_install_command() -> str:
-    """The uvx prefix that installs the local extra with a GPU build of PyTorch."""
-    backend = "" if sys.platform == "darwin" else "--torch-backend auto "
-    return f'uvx {backend}--from "meetdown[local]" meetdown'
+    """The uvx prefix that installs the local extra with a GPU build of the engine."""
+    index = engine_gpu_index()
+    option = f"--index {index} " if index else ""
+    return f'uvx {option}--from "meetdown[local]" meetdown'
 
 
 def local_extra_missing(missing: Iterable[str]) -> str:
@@ -535,16 +550,16 @@ def local_extra_missing(missing: Iterable[str]) -> str:
 
 def local_model_unknown(value: str) -> str:
     return (
-        f"unknown local model {value!r}. Use best, light, fast, auto, or a Hugging "
-        "Face model ID such as Qwen/Qwen3-ASR-1.7B-hf. Run 'meetdown models' to "
-        "compare them."
+        f"unknown local model {value!r}. Use best, light, fast, auto, a GGUF file "
+        "on this computer, or a GGUF file on Hugging Face written as "
+        "owner/repo/file.gguf. Run 'meetdown models' to compare them."
     )
 
 
 def local_model_env_unknown(value: str) -> str:
     return (
-        f"{MEETDOWN_LOCAL_MODEL_ENV} must be best, light, fast, auto, or a Hugging "
-        f"Face model ID (got {value!r})"
+        f"{MEETDOWN_LOCAL_MODEL_ENV} must be best, light, fast, auto, a GGUF file, "
+        f"or owner/repo/file.gguf (got {value!r})"
     )
 
 
@@ -559,33 +574,42 @@ def auto_choice_reason(why: str) -> str:
 
 
 AUTO_REASON_GPU = "this GPU has enough memory for it"
-AUTO_REASON_SMALL_MAC = "this Mac has less than 16 GB of memory"
-AUTO_REASON_LOW_MEMORY = "this computer has less than 6 GB of memory"
-AUTO_REASON_CPU = (
-    "no supported GPU was found; --model best is more accurate but about twice as slow"
+AUTO_REASON_UNKNOWN_GPU = (
+    "the GPU's memory could not be read; try --model best on a GPU with 6 GB or more"
 )
+AUTO_REASON_CPU = (
+    "no supported GPU was found; --model best is more accurate but about 1.5 times "
+    "as slow"
+)
+GPU_API_NAMES = {"cuda": "CUDA", "vulkan": "Vulkan", "metal": "Metal"}
+UNKNOWN_GPU_NAME = "GPU"
 
 
 def auto_reason_small_gpu(minimum_gb: float) -> str:
     return f"this GPU has less than {minimum_gb:g} GB of memory"
 
 
+def auto_reason_small_mac(minimum_gb: float) -> str:
+    return f"this Mac has less than {minimum_gb:g} GB of memory"
+
+
 def local_device_unavailable(device: str) -> str:
     return (
-        f"{MEETDOWN_LOCAL_DEVICE_ENV}={device}, but the installed PyTorch cannot use "
-        "that device"
+        f"{MEETDOWN_LOCAL_DEVICE_ENV}={device}, but the installed speech engine has "
+        f"no GPU support. Run meetdown with '{local_install_command()} ...' to get "
+        "its GPU build, or set the variable to cpu."
     )
 
 
 def local_device_unknown(device: str) -> str:
-    return f"{MEETDOWN_LOCAL_DEVICE_ENV} must be cpu, cuda, cuda:N, or mps (got {device!r})"
+    return f"{MEETDOWN_LOCAL_DEVICE_ENV} must be cpu, gpu, or gpu:N (got {device!r})"
 
 
-def local_cuda_torch_missing(gpu_name: str) -> str:
+def local_gpu_build_missing(gpu_name: str) -> str:
     return (
-        f"found {gpu_name}, but the installed PyTorch has no CUDA support, so local "
-        "models run on the CPU, which is much slower. Run meetdown with "
-        f"'{local_install_command()} ...' to get the CUDA build of PyTorch."
+        f"found {gpu_name}, but the installed speech engine has no GPU support, so "
+        "local models run on the CPU, which is much slower. Run meetdown with "
+        f"'{local_install_command()} ...' to get its GPU build."
     )
 
 
@@ -614,7 +638,16 @@ def local_downloading(repo_id: str, size_gb: float) -> str:
 
 
 def local_downloading_custom(model_id: str) -> str:
-    return f"Checking {model_id} in the Hugging Face cache and downloading what is missing."
+    return (
+        f"Checking {model_id} in the Hugging Face cache and downloading it if missing."
+    )
+
+
+def local_download_mismatch(filename: str, repo_id: str) -> str:
+    return (
+        f"the downloaded {filename} from {repo_id} is not the pinned file (size or "
+        "SHA-256 differ), so it was removed. Run meetdown again to download it again."
+    )
 
 
 def local_download_failed(repo_id: str, error: object) -> str:
@@ -626,10 +659,6 @@ def local_download_failed(repo_id: str, error: object) -> str:
 
 def local_finding_speakers(repo_id: str) -> str:
     return f"Finding speakers with {repo_id}..."
-
-
-def local_diarization_progress(percent: int) -> str:
-    return f"Finding speakers: {percent}%"
 
 
 def local_transcribing(windows: int, label: str) -> str:
@@ -658,21 +687,36 @@ def _count(number: int, noun: str) -> str:
     return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
 
 
+LOCAL_FILE_REVISION = "local file"
+
+
+def local_engine_label(version: str | None, backend: str) -> str:
+    return f"CrispASR {version or 'unknown version'} ({backend} backend)"
+
+
 def local_speech_detection_only(repo_id: str) -> str:
     return f"{repo_id} (speech detection only)"
 
 
-def local_model_unsupported(path: str, model_type: str) -> str:
+def local_model_unsupported(path: str, backend: str) -> str:
     return (
-        f"{path} is not a supported local speech model (model_type {model_type!r}). "
-        "Use a Qwen3-ASR or Nemotron 3.5 ASR checkpoint in transformers format."
+        f"{path} is not a supported local speech model (CrispASR backend "
+        f"{backend!r}). Use a Qwen3-ASR or Nemotron 3.5 ASR GGUF made for CrispASR."
     )
 
 
-def local_out_of_memory(hardware: str) -> str:
+def local_engine_failed(action: str, hardware: str, detail: str) -> str:
+    tail = f" Engine output: {detail}" if detail else ""
     return (
-        f"the local model ran out of memory on {hardware}, even one window at a "
-        f"time. Try --model light or --model fast, or set {MEETDOWN_LOCAL_DEVICE_ENV}=cpu."
+        f"the local speech engine could not {action} on {hardware}. Try --model light "
+        f"or --model fast, or set {MEETDOWN_LOCAL_DEVICE_ENV}=cpu.{tail}"
+    )
+
+
+def local_language_required(label: str) -> str:
+    return (
+        f"{label} needs the meeting's language: give --language (for example "
+        "--language ko-KR), or use --model light or --model best, which detect it"
     )
 
 
@@ -687,10 +731,10 @@ LOCAL_CHUNKING_NOT_SUPPORTED = (
 )
 
 
-DEFAULTS_LOCAL_MODEL_AUTO = "auto (best, light, or fast for this computer)"
+DEFAULTS_LOCAL_MODEL_AUTO = "auto (best or light for this computer)"
 DEFAULTS_LOCAL_EXTRA_LABEL = "local extra"
 MODELS_NOT_MEASURED = "not measured yet"
-MODELS_PREDICTED_SUFFIX = " (predicted; PyTorch is not installed)"
+MODELS_PREDICTED_SUFFIX = " (predicted; the local extra is not installed)"
 MODELS_DIFFERENCE_NOTE = (
     "vs CLOVA: character difference from a CLOVA Speech transcript of a 30-minute "
     "Korean meeting; lower is closer. CLOVA itself is not error-free."

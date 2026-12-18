@@ -163,48 +163,59 @@ Gemini uses inline audio requests, so larger files are split automatically.
 ## Local models (no API key)
 
 `--provider local` transcribes on your computer with open models, so the audio
-never leaves it. It needs the optional `local` extra. On Windows and Linux,
-`--torch-backend auto` makes uv install the CUDA build of PyTorch when an NVIDIA
-GPU is present:
+never leaves it. It needs the optional `local` extra, which runs the models with
+[CrispASR](https://github.com/CrispStrobe/CrispASR), a ggml speech engine, so no
+PyTorch is installed. On Windows x64 and Linux x86_64, `--index` brings the
+engine's Vulkan build, which uses NVIDIA, AMD and Intel GPUs:
 
 ```powershell
-uvx --torch-backend auto --from "meetdown[local]" meetdown meeting.m4a -o meeting.md --provider local
+uvx --index https://crispstrobe.github.io/CrispASR/whl/vulkan/ --from "meetdown[local]" meetdown meeting.m4a -o meeting.md --provider local
 ```
 
-On a Mac with Apple Silicon, leave out `--torch-backend auto`:
+On a Mac, and on other platforms, leave out `--index`: PyPI has the engine's
+Metal build for Apple Silicon and its CPU build for the rest.
 
 ```bash
 uvx --from "meetdown[local]" meetdown meeting.m4a -o meeting.md --provider local
 ```
+
+The engine itself is a download of about 30 MB (the Vulkan build for Windows).
 
 Pick a model by purpose with `--model`, so you never type a model name. Without
 `--model`, `auto` picks one for the hardware:
 
 | `--model` | Model | Download | Memory | 1 h of audio: GPU / 16-core CPU | vs CLOVA |
 | --- | --- | --- | --- | --- | --- |
-| `best` | Qwen3-ASR-1.7B | 4.1 GB | 6 GB GPU or 9 GB RAM | about 2 min / 27 min | 27% |
-| `light` | Qwen3-ASR-0.6B | 1.6 GB | 3.7 GB GPU or 4 GB RAM | about 1 min / 16 min | 31% |
-| `fast` | Nemotron 3.5 ASR 0.6B | 2.6 GB | 2.7 GB GPU or 3.4 GB RAM | under 1 min / 5 min | 40% |
+| `best` | Qwen3-ASR-1.7B | 2.5 GB | 4.9 GB GPU or 3.4 GB RAM | about 2 min / 14 min | 28% |
+| `light` | Qwen3-ASR-0.6B | 1.0 GB | 3.1 GB GPU or 2.2 GB RAM | about 1.5 min / 9 min | 33% |
+| `fast` | Nemotron 3.5 ASR 0.6B | 0.7 GB | 1.4 GB GPU or 1.5 GB RAM | about 2 min / 5 min | 37% |
 
 "vs CLOVA" is the character difference from a CLOVA Speech transcript of a
 30-minute Korean meeting; lower is closer, and CLOVA itself makes mistakes too.
-GPU times were measured on an RTX 5070 Ti and CPU times on a 16-core Ryzen 9
-9950X; a 4-core laptop takes about four times as long. `light` may write long
-English passages in Korean, and `fast` skips some speech, so use it for drafts.
-All three find speaker turns with Nemotron-3-Diarization (0.4 GB), which tells
-apart up to 8 speakers.
+GPU times were measured with the Vulkan build on an RTX 5070 Ti and CPU times on
+a 16-core Ryzen 9 9950X; a 4-core laptop takes about four times as long. `light`
+may write long English passages in Korean. `fast` needs `--language`, because
+the engine's Nemotron cannot tell the language by itself, and it skips some
+speech, so use it for drafts on slow computers. All three find speaker turns
+with Nemotron-3-Diarization (0.1 GB), which tells apart up to 8 speakers and
+takes seconds even on a CPU.
+
+The models are GGUF files at pinned revisions: NVIDIA publishes the diarization
+model in this format, and the speech models are the CrispASR project's
+conversions of the original Qwen and NVIDIA checkpoints (Q8_0).
 
 `auto` picks:
 
-- `best` on an NVIDIA GPU with at least 6 GB of memory, or on an Apple Silicon
-  Mac with at least 16 GB of memory.
-- `light` on smaller GPUs and Macs, and on computers without a supported GPU.
-  Pass `--model best` there when accuracy matters more than time.
-- `fast` on computers with less than 6 GB of memory.
+- `best` on a GPU with at least 5.5 GB of memory, or on an Apple Silicon Mac
+  with at least 12 GB of memory. meetdown reads an NVIDIA GPU's memory with
+  `nvidia-smi`.
+- `light` everywhere else, including GPUs whose memory it cannot read. Pass
+  `--model best` there when accuracy matters more than time.
 
 meetdown prints the model it chose and why, and records the model ID, its
-revision, the device, and timings in the Markdown processing options. To set a
-default for one computer, such as a slower laptop, set `MEETDOWN_LOCAL_MODEL`:
+revision, the engine, the device, and timings in the Markdown processing
+options. To set a default for one computer, such as a slower laptop, set
+`MEETDOWN_LOCAL_MODEL`:
 
 ```powershell
 $env:MEETDOWN_LOCAL_MODEL="light"
@@ -215,33 +226,36 @@ picks, the expected time per hour of audio, and which models are downloaded.
 `meetdown models --json` prints the same information for scripts.
 
 ```powershell
-uvx --torch-backend auto --from "meetdown[local]" meetdown models
+uvx --index https://crispstrobe.github.io/CrispASR/whl/vulkan/ --from "meetdown[local]" meetdown models
 ```
 
-Models download once into the Hugging Face cache at pinned revisions, and later
-runs work offline. `--model` also accepts a Hugging Face model ID or a local
-folder holding a Qwen3-ASR or Nemotron 3.5 ASR checkpoint in transformers
-format, which is useful for trying a fine-tuned model.
+Models download once into the Hugging Face cache, and meetdown checks each
+file's size and SHA-256 after downloading; later runs work offline. `--model`
+also accepts a GGUF file on this computer, or one on Hugging Face written as
+`owner/repo/file.gguf`, for a Qwen3-ASR or Nemotron 3.5 ASR model made for
+CrispASR, which is useful for trying a fine-tuned model.
 
 Notes on local runs:
 
 - When no API provider is configured and the `local` extra is installed,
   meetdown uses local models without `--provider local`. Set
   `MEETDOWN_PROVIDER=local` to prefer them even when API keys are configured.
-- `--language` names the main language. Speech windows detected as another
-  language, other than English, are transcribed again in the main language,
-  which fixes short or mumbled windows written in the wrong script. With the
-  default `auto`, the main language is the one spoken the most.
+- `--language` names the main language. Speech windows written in another
+  script, other than English, are transcribed again in the main language, which
+  fixes short or mumbled windows written in the wrong script. With the default
+  `auto`, the main language is the one spoken the most.
 - `--start` and `--end` work as usual. `--chunk-duration` is not used, because
   local runs have no request limit.
-- If meetdown warns that PyTorch has no CUDA support even though the computer
-  has an NVIDIA GPU, run it with `--torch-backend auto` as shown above.
-- `MEETDOWN_LOCAL_DEVICE` overrides the device: `cpu`, `cuda`, `cuda:1`, or `mps`.
-- Apple Silicon Macs run the models on the GPU through PyTorch's MPS backend;
-  their speed has not been measured yet. Intel Macs are not supported because
-  current PyTorch releases no longer ship builds for them.
-- Licenses: Qwen3-ASR is Apache-2.0, and the NVIDIA Nemotron models are under
-  OpenMDW-1.1.
+- If meetdown warns that the speech engine has no GPU support even though the
+  computer has a GPU, run it with `--index` as shown above. NVIDIA GPUs can also
+  use the engine's CUDA build from `https://crispstrobe.github.io/CrispASR/whl/cuda/`,
+  a much larger download (about 830 MB on Windows).
+- `MEETDOWN_LOCAL_DEVICE` overrides the device: `cpu`, `gpu`, or `gpu:1` for the
+  second GPU.
+- Apple Silicon Macs run the models on the GPU through Metal; their speed has
+  not been measured yet.
+- Licenses: CrispASR is MIT, Qwen3-ASR is Apache-2.0, and the NVIDIA Nemotron
+  models are under OpenMDW-1.1.
 
 ## Chunk long recordings
 
