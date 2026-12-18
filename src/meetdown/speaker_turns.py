@@ -6,6 +6,7 @@ CLOVA Speech transcripts: merging short pauses, dropping blips, and joining
 turns into 15-second windows gave the lowest character difference.
 """
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -33,6 +34,26 @@ class Turn:
 QuietCut = Callable[[float, float], float | None]
 """Return a quieter cut time for a turn that starts at the first argument and is
 cut at the second, or None to keep the cut."""
+
+
+def labels_from_turns(
+    turns: Sequence[tuple[float, float, int]],
+    total_seconds: float,
+    frame_seconds: float = FRAME_SECONDS,
+) -> list[int]:
+    """Paint (start, end, speaker) turns onto frames, -1 where nobody speaks.
+
+    Where turns overlap, the speaker of the longer turn keeps the frame, so a
+    short interjection does not split the main speaker's turn.
+    """
+    frames = max(0, math.ceil(total_seconds / frame_seconds))
+    labels = [-1] * frames
+    for start, end, speaker in sorted(turns, key=lambda turn: turn[1] - turn[0]):
+        first = max(0, int(round(start / frame_seconds)))
+        last = min(frames, int(round(end / frame_seconds)))
+        if last > first:
+            labels[first:last] = [speaker] * (last - first)
+    return labels
 
 
 def turns_from_frame_labels(
@@ -129,6 +150,76 @@ def speakers_by_first_appearance(windows: Sequence[Turn]) -> dict[int, int]:
         if window.speaker not in labels:
             labels[window.speaker] = len(labels) + 1
     return labels
+
+
+_SCRIPT_RANGES: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
+    ("hangul", ((0xAC00, 0xD7A3), (0x1100, 0x11FF), (0x3130, 0x318F))),
+    ("kana", ((0x3040, 0x30FF), (0x31F0, 0x31FF))),
+    ("han", ((0x4E00, 0x9FFF), (0x3400, 0x4DBF), (0xF900, 0xFAFF))),
+    ("cyrillic", ((0x0400, 0x04FF),)),
+    ("arabic", ((0x0600, 0x06FF), (0x0750, 0x077F))),
+    ("devanagari", ((0x0900, 0x097F),)),
+    ("thai", ((0x0E00, 0x0E7F),)),
+    ("greek", ((0x0370, 0x03FF),)),
+    ("hebrew", ((0x0590, 0x05FF),)),
+)
+# The language a script stands for, and the languages written in it. Latin text
+# counts as English unless the meeting's own language is written in Latin.
+_SCRIPT_LANGUAGES: dict[str, tuple[str, frozenset[str]]] = {
+    "hangul": ("ko", frozenset({"ko"})),
+    "kana": ("ja", frozenset({"ja"})),
+    "han": ("zh", frozenset({"zh", "yue", "ja"})),
+    "cyrillic": (
+        "ru",
+        frozenset({"ru", "uk", "bg", "mk", "sr", "be", "kk", "ky", "tg", "mn"}),
+    ),
+    "arabic": ("ar", frozenset({"ar", "fa", "ur", "ps", "ku"})),
+    "devanagari": ("hi", frozenset({"hi", "mr", "ne"})),
+    "thai": ("th", frozenset({"th"})),
+    "greek": ("el", frozenset({"el"})),
+    "hebrew": ("he", frozenset({"he"})),
+}
+_NON_LATIN_LANGUAGES: frozenset[str] = frozenset(
+    language for _, languages in _SCRIPT_LANGUAGES.values() for language in languages
+)
+_KANA_SHARE_FOR_JAPANESE = 0.1
+
+
+def _script(char: str) -> str | None:
+    point = ord(char)
+    for name, ranges in _SCRIPT_RANGES:
+        if any(low <= point <= high for low, high in ranges):
+            return name
+    if char.isascii() or 0x00C0 <= point <= 0x024F or 0x1E00 <= point <= 0x1EFF:
+        return "latin"
+    return None
+
+
+def written_language(text: str, main_language: str | None = None) -> str | None:
+    """Name the language a transcript is written in, judged by its script.
+
+    The speech engine strips the language a model detected, and what the
+    language retry needs is the script a window came out in: Korean speech
+    written in Han or kana is the misdetection to redo. Japanese mixes Han with
+    kana, so any real share of kana makes the text Japanese. Returns None for
+    text without letters.
+    """
+    counts: dict[str, int] = {}
+    for char in text:
+        if char.isalpha() and (script := _script(char)) is not None:
+            counts[script] = counts.get(script, 0) + 1
+    if not counts:
+        return None
+    kana = counts.get("kana", 0)
+    if kana and kana >= _KANA_SHARE_FOR_JAPANESE * (kana + counts.get("han", 0)):
+        counts["kana"] = kana + counts.pop("han", 0)
+    script = max(counts, key=lambda name: counts[name])
+    if script == "latin":
+        if main_language and main_language not in _NON_LATIN_LANGUAGES:
+            return main_language
+        return ENGLISH
+    default, languages = _SCRIPT_LANGUAGES[script]
+    return main_language if main_language in languages else default
 
 
 def plan_language_retry(

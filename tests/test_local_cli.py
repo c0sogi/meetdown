@@ -23,7 +23,7 @@ def clear_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def local_extra(monkeypatch: pytest.MonkeyPatch, *, installed: bool = True) -> None:
-    missing = [] if installed else ["numpy", "torch", "transformers"]
+    missing = [] if installed else ["numpy", "crispasr", "huggingface_hub"]
     monkeypatch.setattr(
         "meetdown.providers.missing_local_dependencies", lambda: list(missing)
     )
@@ -60,8 +60,8 @@ def fake_local_run(captured: dict[str, object]):
                 "model_alias": alias,
                 "model_revision": "abc123",
                 "model_choice": "chosen by auto because this GPU has enough memory for it",
-                "device": "NVIDIA GeForce RTX 4060 (8 GB)",
-                "dtype": "bfloat16",
+                "engine": "CrispASR 0.8.60+vulkan (qwen3 backend)",
+                "device": "NVIDIA GeForce RTX 4060 (8 GB, Vulkan)",
                 "speakers": 1,
                 "processing_seconds": 12.5,
             },
@@ -119,7 +119,8 @@ def test_local_run_records_the_model_and_costs_nothing(
     assert summary["provider"] == "local"
     assert summary["model"] == "example/light"
     assert summary["local"]["model_alias"] == "light"
-    assert summary["local"]["device"] == "NVIDIA GeForce RTX 4060 (8 GB)"
+    assert summary["local"]["device"] == "NVIDIA GeForce RTX 4060 (8 GB, Vulkan)"
+    assert summary["local"]["engine"] == "CrispASR 0.8.60+vulkan (qwen3 backend)"
     assert summary["estimated_cost"]["amount"] == "$0 USD"
     assert summary["media_duration_seconds"] == 1800.0
 
@@ -231,18 +232,17 @@ def fake_overview_environment(
 ) -> None:
     clear_provider_env(monkeypatch)
     machine = Hardware(
-        device="cuda",
+        device="vulkan",
         name="NVIDIA GeForce RTX 4060",
         memory_gb=8.0,
         threads=None,
-        torch_installed=installed,
-        device_string="cuda",
+        engine_installed=installed,
     )
-    monkeypatch.setattr(local_models, "detect_hardware", lambda use_torch=True: machine)
+    monkeypatch.setattr(local_models, "detect_hardware", lambda: machine)
     monkeypatch.setattr(
         local_models,
         "missing_local_dependencies",
-        lambda: [] if installed else ["torch"],
+        lambda: [] if installed else ["crispasr"],
     )
     monkeypatch.setattr(local_models, "hub_cache_dir", lambda: tmp_path)
 
@@ -261,8 +261,12 @@ def test_models_json_lists_aliases_and_the_auto_pick(
     assert [model["alias"] for model in overview["models"]] == ["best", "light", "fast"]
     assert overview["auto"]["alias"] == "best"
     assert overview["default"] == "auto"
-    assert overview["hardware"]["description"] == "NVIDIA GeForce RTX 4060 (8 GB)"
+    assert (
+        overview["hardware"]["description"] == "NVIDIA GeForce RTX 4060 (8 GB, Vulkan)"
+    )
     assert not any(model["downloaded"] for model in overview["models"])
+    assert all(model["file"].endswith(".gguf") for model in overview["models"])
+    assert overview["engine"]["package"] == "crispasr"
 
 
 def test_models_view_shows_the_install_command_when_the_extra_is_missing(
@@ -279,7 +283,8 @@ def test_models_view_shows_the_install_command_when_the_extra_is_missing(
     output = re.sub(r"\s+", " ", capsys.readouterr().out)
     assert "best (auto)" in output
     assert 'meetdown[local]" meetdown meeting.m4a --provider local' in output
-    assert "predicted; PyTorch is not installed" in output
+    assert "predicted; the local extra is not installed" in output
+    assert "torch" not in output.lower()
 
 
 def test_defaults_report_shows_the_local_model_setting(

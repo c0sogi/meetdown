@@ -66,6 +66,9 @@ MEETDOWN_API_URL_ENV: Final = "MEETDOWN_API_URL"
 MEETDOWN_PROVIDER_ENV: Final = "MEETDOWN_PROVIDER"
 MEETDOWN_LOCAL_MODEL_ENV: Final = "MEETDOWN_LOCAL_MODEL"
 MEETDOWN_LOCAL_DEVICE_ENV: Final = "MEETDOWN_LOCAL_DEVICE"
+# CrispASR publishes its Vulkan builds (Windows x64, Linux x86_64) on its own
+# package index; PyPI carries the CPU builds and the Metal build for macOS.
+CRISPASR_VULKAN_INDEX: Final = "https://crispstrobe.github.io/CrispASR/whl/vulkan/"
 NOTION_TOKEN_ENV: Final = "NOTION_TOKEN"
 NOTION_PARENT_PAGE_ID_ENV: Final = "NOTION_PARENT_PAGE_ID"
 PROVIDER_ENV_NAMES: Final[tuple[str, ...]] = (
