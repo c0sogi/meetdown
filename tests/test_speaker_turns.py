@@ -138,7 +138,9 @@ def test_painted_turns_follow_the_usual_turn_rules() -> None:
     ("text", "main_language", "expected"),
     [
         ("회의를 시작하겠습니다. sensor 결과를 보죠", None, "ko"),
-        ("We will review the sensor results.", None, "en"),
+        ("We will review the sensor results.", None, "und-Latn"),
+        ("Nous allons commencer la réunion.", None, "und-Latn"),
+        ("Nous allons commencer la réunion.", "fr", "fr"),
         ("We will review the sensor results.", "ko", "en"),
         ("Wir prüfen die Ergebnisse.", "de", "de"),
         ("会議を始めます", None, "ja"),
@@ -153,6 +155,22 @@ def test_written_language_follows_the_script(
     text: str, main_language: str | None, expected: str | None
 ) -> None:
     assert written_language(text, main_language) == expected
+
+
+def test_a_latin_script_meeting_in_auto_mode_retries_nothing() -> None:
+    # A French meeting with an Arabic-script window: auto mode cannot tell French
+    # from English by script, so it forces neither on the odd window.
+    texts = ["Nous allons commencer la réunion.", "Voici les résultats.", "مرحبا"]
+    languages = [written_language(text) for text in texts]
+
+    assert languages == ["und-Latn", "und-Latn", "ar"]
+    assert plan_language_retry(languages, [10.0, 10.0, 1.0], None) == (None, [])
+
+
+def test_latin_windows_in_a_korean_meeting_are_kept() -> None:
+    languages = ["ko", "und-Latn", "ko", "zh"]
+
+    assert plan_language_retry(languages, [10.0, 1.0, 10.0, 1.0], None) == ("ko", [3])
 
 
 def test_korean_written_in_han_is_retried_as_korean() -> None:

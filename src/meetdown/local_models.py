@@ -541,11 +541,21 @@ def detect_hardware() -> Hardware:
         return _cpu_hardware(installed, notes)
 
     device: DeviceKind = "cuda" if "cuda" in usable and gpus else "vulkan"
-    if gpus:
-        name, memory = gpus[index if index is not None and index < len(gpus) else 0]
+    if gpus and (index is None or index < len(gpus)):
+        name, memory = gpus[index or 0]
         return Hardware(device, name, memory, cpu_threads(), installed, index)
+    if device == "cuda":
+        # CUDA numbers the same NVIDIA GPUs nvidia-smi lists, so this one is absent.
+        raise ValueError(
+            ui_text.local_gpu_index_unavailable(override.strip(), len(gpus))
+        )
+    # Vulkan also numbers other GPUs (an integrated one, say), so the index may
+    # be real; just do not borrow another GPU's name and memory for it.
+    notes = (
+        (ui_text.local_gpu_index_unlisted(index),) if gpus and index is not None else ()
+    )
     return Hardware(
-        device, ui_text.UNKNOWN_GPU_NAME, None, cpu_threads(), installed, index
+        device, ui_text.UNKNOWN_GPU_NAME, None, cpu_threads(), installed, index, notes
     )
 
 

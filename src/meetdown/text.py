@@ -593,6 +593,21 @@ def auto_reason_small_mac(minimum_gb: float) -> str:
     return f"this Mac has less than {minimum_gb:g} GB of memory"
 
 
+def local_gpu_index_unavailable(device: str, count: int) -> str:
+    plural = "" if count == 1 else "s"
+    return (
+        f"{MEETDOWN_LOCAL_DEVICE_ENV}={device}, but nvidia-smi lists {count} NVIDIA "
+        f"GPU{plural} (gpu:0 to gpu:{count - 1})."
+    )
+
+
+def local_gpu_index_unlisted(index: int) -> str:
+    return (
+        f"gpu:{index} is not an NVIDIA GPU that nvidia-smi lists, so its memory is "
+        f"unknown. The Vulkan engine uses its device {index}."
+    )
+
+
 def local_device_unavailable(device: str) -> str:
     return (
         f"{MEETDOWN_LOCAL_DEVICE_ENV}={device}, but the installed speech engine has "

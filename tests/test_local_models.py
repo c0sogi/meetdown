@@ -333,6 +333,49 @@ def test_asking_for_a_gpu_without_a_gpu_build_fails(
         machine_with(monkeypatch, backends=(), gpus=[], device="gpu")
 
 
+def test_a_vulkan_index_past_the_nvidia_gpus_does_not_borrow_their_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Vulkan also counts an integrated GPU, so gpu:1 may be real on a one-NVIDIA PC.
+    machine = machine_with(
+        monkeypatch,
+        backends=("vulkan",),
+        gpus=[("NVIDIA GeForce RTX 5070 Ti", 15.9)],
+        device="gpu:1",
+    )
+
+    assert (machine.name, machine.memory_gb, machine.gpu_index) == ("GPU", None, 1)
+    assert "gpu:1" in machine.notes[0]
+    assert choose_auto_model(machine)[0] == LIGHT
+
+
+def test_a_cuda_index_past_the_nvidia_gpus_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="nvidia-smi lists 1 NVIDIA GPU"):
+        machine_with(
+            monkeypatch,
+            backends=("cuda", "vulkan"),
+            gpus=[("NVIDIA GeForce RTX 5070 Ti", 15.9)],
+            device="gpu:2",
+        )
+
+
+def test_a_listed_gpu_index_uses_that_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    machine = machine_with(
+        monkeypatch,
+        backends=("cuda", "vulkan"),
+        gpus=[("NVIDIA GeForce RTX 4060", 8.0), ("NVIDIA GeForce RTX 5070 Ti", 15.9)],
+        device="gpu:1",
+    )
+
+    assert (machine.device, machine.name, machine.gpu_index) == (
+        "cuda",
+        "NVIDIA GeForce RTX 5070 Ti",
+        1,
+    )
+
+
 def test_an_unknown_vulkan_gpu_keeps_its_index(monkeypatch: pytest.MonkeyPatch) -> None:
     machine = machine_with(monkeypatch, backends=("vulkan",), gpus=[], device="gpu:1")
 

@@ -48,6 +48,7 @@ from meetdown.speaker_turns import (
     group_turns,
     labels_from_turns,
     move_forced_cuts_to_quiet,
+    UNDETERMINED_LATIN,
     plan_language_retry,
     speakers_by_first_appearance,
     turns_from_frame_labels,
@@ -542,7 +543,7 @@ def run_local_transcription(
         }
         if config.diarization:
             segment["speaker"] = {"label": str(labels[window.speaker])}
-        if language:
+        if language and language != UNDETERMINED_LATIN:
             segment["language"] = language
         segments.append(segment)
 

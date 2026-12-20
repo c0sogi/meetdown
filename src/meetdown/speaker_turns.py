@@ -20,6 +20,9 @@ WINDOW_GAP_SECONDS = 1.0
 # misdetection to correct.
 SECONDARY_LANGUAGE_SHARE = 0.15
 ENGLISH = "en"
+# BCP 47 for "some language written in Latin script": the script alone cannot
+# tell English from French or German, so auto mode does not guess one.
+UNDETERMINED_LATIN = "und-Latn"
 
 
 @dataclass(frozen=True)
@@ -201,8 +204,10 @@ def written_language(text: str, main_language: str | None = None) -> str | None:
     The speech engine strips the language a model detected, and what the
     language retry needs is the script a window came out in: Korean speech
     written in Han or kana is the misdetection to redo. Japanese mixes Han with
-    kana, so any real share of kana makes the text Japanese. Returns None for
-    text without letters.
+    kana, so any real share of kana makes the text Japanese. Latin script names
+    ``main_language`` when that is written in Latin script, English when the
+    meeting's language is another script, and UNDETERMINED_LATIN when no
+    language was given. Returns None for text without letters.
     """
     counts: dict[str, int] = {}
     for char in text:
@@ -215,9 +220,9 @@ def written_language(text: str, main_language: str | None = None) -> str | None:
         counts["kana"] = kana + counts.pop("han", 0)
     script = max(counts, key=lambda name: counts[name])
     if script == "latin":
-        if main_language and main_language not in _NON_LATIN_LANGUAGES:
-            return main_language
-        return ENGLISH
+        if not main_language:
+            return UNDETERMINED_LATIN
+        return main_language if main_language not in _NON_LATIN_LANGUAGES else ENGLISH
     default, languages = _SCRIPT_LANGUAGES[script]
     return main_language if main_language in languages else default
 
@@ -233,8 +238,9 @@ def plan_language_retry(
     language and write it in that script. ``languages`` holds the detected
     language code per window (None when the window produced no text). The main
     language is ``main_language`` when given, otherwise the language with the
-    most speech. English and any language with at least 15% of the speech are
-    kept as they are.
+    most speech. English, undetermined Latin script and any language with at
+    least 15% of the speech are kept as they are. When undetermined Latin script
+    has the most speech, no language can be forced, so nothing is retried.
     """
     totals: dict[str, float] = {}
     for language, seconds in zip(languages, durations):
@@ -244,8 +250,10 @@ def plan_language_retry(
         return main_language, []
 
     target = main_language or max(totals, key=lambda key: totals[key])
+    if target == UNDETERMINED_LATIN:
+        return None, []
     overall = sum(totals.values()) or 1.0
-    expected = {target, ENGLISH} | {
+    expected = {target, ENGLISH, UNDETERMINED_LATIN} | {
         language
         for language, seconds in totals.items()
         if seconds / overall >= SECONDARY_LANGUAGE_SHARE
