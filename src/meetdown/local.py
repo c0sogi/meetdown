@@ -2,72 +2,68 @@
 
 The pipeline decodes the audio with ffmpeg, finds speaker turns with
 Nemotron-3-Diarization, joins neighbouring turns into windows of up to 15 s,
-transcribes the windows in batches, and transcribes windows detected in an
-unexpected language again with the meeting's main language forced.
+transcribes the windows, and transcribes windows written in an unexpected
+language again with the meeting's main language forced.
 
-This module needs the optional ``local`` extra. Import it lazily.
+The models are GGUF files run by CrispASR, a ggml speech engine, so nothing here
+needs PyTorch. This module needs the optional ``local`` extra. Import it lazily.
 """
 
+import contextlib
+import hashlib
 import importlib
-import math
-import re
+import os
 import subprocess
+import sys
+import tempfile
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from meetdown import text as ui_text
 from meetdown.chunks import ChunkingError, ffmpeg_executable, validate_time_range
 from meetdown.json_types import JsonObject
 from meetdown.local_models import (
     DIARIZATION_MODEL,
+    FAMILY_BY_BACKEND,
+    LANGUAGES_BY_FAMILY,
     Hardware,
     HubModel,
     LocalFamily,
     LocalModelChoice,
+    cpu_threads,
     detect_hardware,
+    engine_version,
     estimated_minutes_per_hour,
-    import_torch,
+    hub_file_reference,
     is_downloaded,
+    model_file,
     resolve_local_model,
-    snapshot_dir,
 )
 from meetdown.providers import ProviderConfig, ProviderError
 from meetdown.speaker_turns import (
     Turn,
     group_turns,
+    labels_from_turns,
     move_forced_cuts_to_quiet,
+    UNDETERMINED_LATIN,
     plan_language_retry,
     speakers_by_first_appearance,
     turns_from_frame_labels,
+    written_language,
 )
 
 SAMPLE_RATE = 16000
 TURN_PADDING_SECONDS = 0.15
-SPEECH_THRESHOLD = 0.5
-# Nemotron-3-Diarization ships low-latency streaming modes; meetdown reads whole
-# files, so it uses 8 s chunks (100 encoder frames) with 4 look-ahead frames.
-DIARIZATION_STREAMING_MODE = "offline8s"
-DIARIZATION_CHUNK_FRAMES = (100, 4)
-ACCELERATOR_BATCH_SIZE = 8
-CPU_BATCH_SIZE = 4
-MIN_NEW_TOKENS = 64
-NEW_TOKENS_PER_SECOND = 10
-CUSTOM_MODEL_PATTERNS = ["*.json", "*.jinja", "*.safetensors", "*.txt", "*.model"]
 LOCAL_RUN_KEY = "local_run"
-_LOCALE_TAG_RE = re.compile(r"<([a-z]{2,3}-[A-Z]{2})>")
+ENGINE_OUTPUT_TAIL = 600
+NEMOTRON_CONTEXT_PRESET_ENV = "CRISPASR_NEMOTRON_CONTEXT_PRESET"
+NEMOTRON_CONTEXT_PRESET = "3"
+_HASH_CHUNK = 1 << 24
 
 Progress = Callable[[str], None]
-
-
-class SpeechRecognizer(Protocol):
-    def supports(self, language: str) -> bool: ...
-
-    def transcribe(
-        self, audios: Sequence[Any], language: str | None
-    ) -> list[tuple[str, str | None]]: ...
 
 
 @dataclass(frozen=True)
@@ -95,6 +91,49 @@ class _Ticker:
         if percent >= self._next:
             self._emit(percent)
             self._next = (percent // 10 + 1) * 10
+
+
+class _EngineOutput:
+    """What the speech engine prints, kept out of meetdown's own output.
+
+    The engine writes device lists and per-call notes straight to the process's
+    stdout and stderr, which would break ``--json`` and clutter the terminal.
+    Each engine call runs with both redirected to a scratch file; the last
+    characters are kept to explain a failure.
+    """
+
+    def __init__(self) -> None:
+        self._tail = ""
+
+    def tail(self) -> str:
+        return " ".join(self._tail.split())[-ENGINE_OUTPUT_TAIL:]
+
+    @contextlib.contextmanager
+    def captured(self) -> Generator[None]:
+        for stream in (sys.stdout, sys.stderr):
+            with contextlib.suppress(Exception):
+                stream.flush()
+        try:
+            saved = (os.dup(1), os.dup(2))
+        except OSError:  # no standard streams to redirect, for example under pythonw
+            yield
+            return
+        sink = tempfile.TemporaryFile()
+        try:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+            try:
+                yield
+            finally:
+                os.dup2(saved[0], 1)
+                os.dup2(saved[1], 2)
+        finally:
+            for descriptor in saved:
+                os.close(descriptor)
+            sink.seek(0)
+            printed = sink.read().decode("utf-8", "replace")
+            sink.close()
+            self._tail = (self._tail + printed)[-ENGINE_OUTPUT_TAIL * 4 :]
 
 
 def language_code(language: str) -> str | None:
@@ -156,33 +195,73 @@ def decode_audio(
     return samples
 
 
-def _model_path(model: HubModel, report: Progress) -> str:
-    """Return the local snapshot folder, downloading the pinned files once."""
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(_HASH_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _remove_cached(path: Path) -> None:
+    """Remove a cache entry and, where the hub cache links it, the blob behind it."""
+    target = path.resolve()
+    for item in {path, target}:
+        with contextlib.suppress(OSError):
+            item.unlink()
+
+
+def _hub() -> Any:
+    return importlib.import_module("huggingface_hub")
+
+
+def _model_path(model: HubModel, report: Progress) -> Path:
+    """Return the cached GGUF file, downloading and checking the pinned one once."""
     if is_downloaded(model):
-        return str(snapshot_dir(model))
+        return model_file(model)
     report(ui_text.local_downloading(model.repo_id, model.download_gb))
-    hub: Any = importlib.import_module("huggingface_hub")
     try:
-        return str(
-            hub.snapshot_download(
-                model.repo_id, revision=model.revision, allow_patterns=list(model.files)
+        downloaded = Path(
+            _hub().hf_hub_download(
+                model.repo_id, model.filename, revision=model.revision
             )
         )
     except Exception as exc:  # network and hub errors vary by version
         raise ProviderError(ui_text.local_download_failed(model.repo_id, exc)) from exc
-
-
-def _custom_model_path(model_id: str, report: Progress) -> str:
-    if Path(model_id).is_dir():
-        return model_id
-    report(ui_text.local_downloading_custom(model_id))
-    hub: Any = importlib.import_module("huggingface_hub")
-    try:
-        return str(
-            hub.snapshot_download(model_id, allow_patterns=CUSTOM_MODEL_PATTERNS)
+    if downloaded.stat().st_size != model.size or _sha256(downloaded) != model.sha256:
+        _remove_cached(downloaded)
+        raise ProviderError(
+            ui_text.local_download_mismatch(model.filename, model.repo_id)
         )
+    return downloaded
+
+
+def _custom_model_path(model_id: str, report: Progress) -> tuple[Path, str]:
+    """Return a GGUF file given by path or owner/repo/file.gguf, with its revision."""
+    if Path(model_id).is_file():
+        return Path(model_id), ui_text.LOCAL_FILE_REVISION
+    reference = hub_file_reference(model_id)
+    if reference is None:
+        raise ProviderError(ui_text.local_model_unknown(model_id))
+    repo_id, filename = reference
+    report(ui_text.local_downloading_custom(model_id))
+    try:
+        return Path(_hub().hf_hub_download(repo_id, filename)), "latest"
     except Exception as exc:
-        raise ProviderError(ui_text.local_download_failed(model_id, exc)) from exc
+        raise ProviderError(ui_text.local_download_failed(repo_id, exc)) from exc
+
+
+def _engine(hardware: Hardware) -> Any:
+    """Import the engine, pointing ggml at the GPU MEETDOWN_LOCAL_DEVICE names."""
+    if hardware.gpu_index is not None:
+        index = str(hardware.gpu_index)
+        os.environ.setdefault("GGML_VK_VISIBLE_DEVICES", index)
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", index)
+    # Nemotron's widest streaming preset (13 frames, about 1 s of look-ahead)
+    # wrote the most of a Korean meeting; meetdown reads whole files, so the
+    # extra latency does not matter.
+    os.environ.setdefault(NEMOTRON_CONTEXT_PRESET_ENV, NEMOTRON_CONTEXT_PRESET)
+    return importlib.import_module("crispasr")
 
 
 _LOADED: dict[tuple[str, ...], Any] = {}
@@ -193,96 +272,6 @@ def _cached(key: tuple[str, ...], build: Callable[[], Any]) -> Any:
     if key not in _LOADED:
         _LOADED[key] = build()
     return _LOADED[key]
-
-
-def _transformers() -> Any:
-    transformers: Any = importlib.import_module("transformers")
-    transformers.logging.set_verbosity_error()
-    # Weight-loading bars add noise to every run; download bars come from
-    # huggingface_hub and stay visible.
-    transformers.logging.disable_progress_bar()
-    return transformers
-
-
-def _compute_dtype(torch: Any, hardware: Hardware) -> Any:
-    if hardware.device == "cuda":
-        major, _minor = torch.cuda.get_device_capability(hardware.device_string)
-        return torch.bfloat16 if major >= 8 else torch.float16
-    if hardware.device == "mps":
-        try:  # bfloat16 on Apple GPUs needs a recent macOS and PyTorch
-            _probe = torch.zeros(1, dtype=torch.bfloat16, device="mps") + 1
-        except (RuntimeError, TypeError):
-            return torch.float16
-        return torch.bfloat16
-    return torch.float32
-
-
-def _free_memory(torch: Any, hardware: Hardware) -> None:
-    if hardware.device == "cuda":
-        torch.cuda.empty_cache()
-    elif hardware.device == "mps":
-        torch.mps.empty_cache()
-
-
-def _is_out_of_memory(exc: BaseException) -> bool:
-    return "out of memory" in str(exc).lower()
-
-
-def _load_diarizer(torch: Any, hardware: Hardware, report: Progress) -> tuple[Any, Any]:
-    path = _model_path(DIARIZATION_MODEL, report)
-
-    def build() -> tuple[Any, Any]:
-        transformers = _transformers()
-        processor = transformers.AutoProcessor.from_pretrained(path)
-        processor.streaming_modes = {
-            **processor.streaming_modes,
-            DIARIZATION_STREAMING_MODE: DIARIZATION_CHUNK_FRAMES,
-        }
-        processor.set_streaming_mode(DIARIZATION_STREAMING_MODE)
-        model = transformers.AutoModelForAudioFrameClassification.from_pretrained(
-            path, dtype=torch.float32
-        )
-        return processor, model.to(hardware.device_string).eval()
-
-    return _cached(("diarization", path, hardware.device_string), build)
-
-
-def _diarization_chunks(processor: Any, audio: Any) -> Iterator[Any]:
-    """Feed the audio as consecutive streaming chunks, as the processor expects."""
-    first = int(processor.num_samples_first_audio_chunk)
-    if len(audio) <= first:
-        yield processor(
-            audio,
-            sampling_rate=SAMPLE_RATE,
-            is_streaming=True,
-            is_first_audio_chunk=True,
-            is_last_audio_chunk=True,
-        )
-        return
-    yield processor(
-        audio[:first],
-        sampling_rate=SAMPLE_RATE,
-        is_streaming=True,
-        is_first_audio_chunk=True,
-    )
-    mel_frame = int(processor.num_mel_frames_per_step)
-    start = int(processor.audio_chunk_start(mel_frame))
-    while (end := start + int(processor.num_samples_per_audio_chunk)) <= len(audio):
-        yield processor(
-            audio[start:end],
-            sampling_rate=SAMPLE_RATE,
-            is_streaming=True,
-            is_first_audio_chunk=False,
-        )
-        mel_frame += int(processor.num_mel_frames_per_step)
-        start = int(processor.audio_chunk_start(mel_frame))
-    yield processor(
-        audio[start:],
-        sampling_rate=SAMPLE_RATE,
-        is_streaming=True,
-        is_first_audio_chunk=False,
-        is_last_audio_chunk=True,
-    )
 
 
 def _quiet_cut_finder(audio: Any) -> Callable[[float, float], float | None]:
@@ -302,201 +291,141 @@ def _quiet_cut_finder(audio: Any) -> Callable[[float, float], float | None]:
 
 
 def find_speaker_turns(
-    torch: Any, audio: Any, hardware: Hardware, report: Progress = _silent
+    engine: Any,
+    audio: Any,
+    hardware: Hardware,
+    output: _EngineOutput,
+    report: Progress = _silent,
 ) -> list[Turn]:
-    """Run streaming diarization over the whole recording and return speaker turns."""
-    processor, model = _load_diarizer(torch, hardware, report)
-    step = int(processor.num_mel_frames_per_step) * int(
-        processor.feature_extractor.hop_length
-    )
-    first = int(processor.num_samples_first_audio_chunk)
-    total = 1 + max(0, math.ceil((len(audio) - first) / step))
-    ticker = _Ticker(
-        total, lambda percent: report(ui_text.local_diarization_progress(percent))
-    )
-    speaker_cache: Any = None
-    logits: list[Any] = []
-    with torch.inference_mode():
-        for index, inputs in enumerate(_diarization_chunks(processor, audio), start=1):
-            output = model(
-                **inputs.to(model.device, dtype=model.dtype),
-                speaker_cache=speaker_cache,
+    """Run Nemotron-3-Diarization over the whole recording and return speaker turns.
+
+    The engine returns overlapping per-speaker turns; they are painted onto
+    10 ms frames and grouped with the same rules as before, so short pauses
+    merge, blips drop, and turns longer than 30 s are cut at a quiet moment.
+    """
+    path = _model_path(DIARIZATION_MODEL, report)
+    seconds = len(audio) / SAMPLE_RATE
+    try:
+        with output.captured():
+            ok, raw = engine.diarize_segments_with_turns(
+                [engine.DiarizeSegment(0.0, seconds)],
+                audio,
+                method=engine.DiarizeMethod.SORTFORMER,
+                pyannote_model_path=str(path),
+                n_threads=hardware.threads or cpu_threads(),
             )
-            logits.append(output.logits.float())
-            speaker_cache = output.speaker_cache
-            ticker.update(index)
-        probabilities = torch.cat(logits, dim=1)[0].sigmoid()
-        active = probabilities.max(dim=-1).values > SPEECH_THRESHOLD
-        speaker = probabilities.argmax(dim=-1)
-        labels = torch.where(active, speaker, torch.full_like(speaker, -1))
-    turns = turns_from_frame_labels([int(label) for label in labels.cpu().tolist()])
+    except RuntimeError as exc:
+        raise ProviderError(
+            ui_text.local_engine_failed(
+                "find speakers", hardware.describe(), output.tail()
+            )
+        ) from exc
+    if not ok:
+        raise ProviderError(
+            ui_text.local_engine_failed(
+                "find speakers", hardware.describe(), output.tail()
+            )
+        )
+    labels = labels_from_turns(
+        [(float(turn.t0), float(turn.t1), int(turn.speaker)) for turn in raw], seconds
+    )
+    turns = turns_from_frame_labels(labels)
     return move_forced_cuts_to_quiet(turns, _quiet_cut_finder(audio))
 
 
-class _QwenRecognizer:
-    """Qwen3-ASR through transformers' native implementation."""
+class _Recognizer:
+    """One speech model loaded in the engine."""
 
-    def __init__(self, torch: Any, path: str, hardware: Hardware, dtype: Any) -> None:
-        transformers = _transformers()
-        names: Any = importlib.import_module(
-            "transformers.models.qwen3_asr.processing_qwen3_asr"
-        )
-        self._torch = torch
-        self._names: dict[str, str] = dict(names.LANGUAGE_CODE_TO_NAME)
-        self._codes = {name.lower(): code for code, name in self._names.items()}
-        self.processor = transformers.AutoProcessor.from_pretrained(path)
-        model = transformers.AutoModelForMultimodalLM.from_pretrained(path, dtype=dtype)
-        self.model = model.to(hardware.device_string).eval()
+    def __init__(
+        self,
+        engine: Any,
+        path: Path,
+        family: LocalFamily | None,
+        hardware: Hardware,
+        output: _EngineOutput,
+    ) -> None:
+        self._output = output
+        try:
+            with output.captured():
+                self._session = engine.Session(
+                    str(path),
+                    n_threads=hardware.threads or cpu_threads(),
+                    use_gpu=hardware.use_gpu,
+                )
+        except RuntimeError as exc:
+            raise ProviderError(
+                ui_text.local_engine_failed(
+                    f"load {path.name}", hardware.describe(), output.tail()
+                )
+            ) from exc
+        self.backend = str(self._session.backend)
+        detected = FAMILY_BY_BACKEND.get(self.backend)
+        if detected is None or (family is not None and family != detected):
+            self._session.close()
+            raise ProviderError(
+                ui_text.local_model_unsupported(str(path), self.backend)
+            )
+        self.family: LocalFamily = detected
+        self._languages = LANGUAGES_BY_FAMILY[detected]
+
+    @property
+    def detects_language(self) -> bool:
+        """Qwen3-ASR finds the language itself; Nemotron in this engine needs one.
+
+        Without a language, the engine's Nemotron port wrote almost nothing for
+        Korean speech (37 of 40 meeting windows came back empty), so it is
+        always told the meeting's language.
+        """
+        return self.family == "qwen3_asr"
 
     def supports(self, language: str) -> bool:
-        return language in self._names
+        return language in self._languages
 
-    def transcribe(
-        self, audios: Sequence[Any], language: str | None
-    ) -> list[tuple[str, str | None]]:
-        inputs = self.processor.apply_transcription_request(
-            audio=list(audios), language=language
-        )
-        inputs = inputs.to(self.model.device, self.model.dtype)
-        longest = max(len(audio) for audio in audios) / SAMPLE_RATE
-        max_new_tokens = int(max(MIN_NEW_TOKENS, longest * NEW_TOKENS_PER_SECOND))
-        with self._torch.inference_mode():
-            output = self.model.generate(
-                **inputs, max_new_tokens=max_new_tokens, do_sample=False
-            )
-        generated = output[:, inputs["input_ids"].shape[1] :]
-        parsed: Any = self.processor.decode(generated, return_format="parsed")
-        items: list[Any] = [parsed] if isinstance(parsed, dict) else list(parsed)
-        results: list[tuple[str, str | None]] = []
-        for item in items:
-            detected = item.get("language")
-            code = language or (
-                self._codes.get(str(detected).lower()) if detected else None
-            )
-            if detected and code is None:
-                code = str(detected).lower()
-            results.append((str(item.get("transcription") or "").strip(), code))
-        return results
-
-
-class _NemotronRecognizer:
-    """Nemotron 3.5 ASR (RNN-T) through transformers' native implementation."""
-
-    def __init__(self, torch: Any, path: str, hardware: Hardware, dtype: Any) -> None:
-        transformers = _transformers()
-        self._torch = torch
-        self.processor = transformers.AutoProcessor.from_pretrained(path)
-        model = transformers.AutoModelForRNNT.from_pretrained(path, dtype=dtype)
-        self.model = model.to(hardware.device_string).eval()
-        self._prompts = set(self.processor.prompt_dictionary)
-
-    def _locale(self, language: str) -> str | None:
-        if language in self._prompts:
-            return language
-        return next(
-            (
-                key
-                for key in sorted(self._prompts)
-                if key.lower().startswith(f"{language}-")
-            ),
-            None,
-        )
-
-    def supports(self, language: str) -> bool:
-        return self._locale(language) is not None
-
-    def transcribe(
-        self, audios: Sequence[Any], language: str | None
-    ) -> list[tuple[str, str | None]]:
-        locale = self._locale(language) if language else "auto"
-        inputs = self.processor(
-            list(audios),
-            sampling_rate=SAMPLE_RATE,
-            language=locale or "auto",
-            return_tensors="pt",
-        )
-        inputs = inputs.to(self.model.device, dtype=self.model.dtype)
-        with self._torch.inference_mode():
-            output = self.model.generate(**inputs, return_dict_in_generate=True)
-        raw = self.processor.batch_decode(output.sequences, skip_special_tokens=False)
-        texts = self.processor.batch_decode(output.sequences, skip_special_tokens=True)
-        results: list[tuple[str, str | None]] = []
-        for raw_text, text in zip(raw, texts):
-            match = _LOCALE_TAG_RE.search(str(raw_text))
-            detected = match.group(1).split("-", 1)[0].lower() if match else None
-            cleaned = _LOCALE_TAG_RE.sub("", str(text)).strip()
-            results.append((cleaned, language or detected))
-        return results
-
-
-def _custom_family(path: str) -> LocalFamily:
-    config = _transformers().AutoConfig.from_pretrained(path)
-    model_type = str(getattr(config, "model_type", ""))
-    if model_type == "qwen3_asr":
-        return "qwen3_asr"
-    if model_type in {"nemotron3_5_asr", "nemotron_asr_streaming"}:
-        return "nemotron_asr"
-    raise ProviderError(ui_text.local_model_unsupported(path, model_type))
+    def transcribe(self, audio: Any, language: str | None) -> str:
+        with self._output.captured():
+            segments = self._session.transcribe(audio, language=language)
+        parts = (str(segment.text).strip() for segment in segments)
+        return " ".join(part for part in parts if part)
 
 
 def _load_recognizer(
-    torch: Any,
+    engine: Any,
     choice: LocalModelChoice,
     hardware: Hardware,
-    dtype: Any,
+    output: _EngineOutput,
     report: Progress,
-) -> tuple[SpeechRecognizer, str]:
-    """Load the speech recognizer and return it with the revision it came from."""
+) -> tuple[_Recognizer, str, Path]:
+    """Load the speech model and return it with its revision and file."""
     if choice.spec is not None:
         path = _model_path(choice.spec.hub, report)
-        family: LocalFamily = choice.spec.family
+        family: LocalFamily | None = choice.spec.family
         revision = choice.spec.hub.revision
     else:
-        path = _custom_model_path(choice.model_id, report)
-        family = _custom_family(path)
-        revision = "local folder" if Path(choice.model_id).is_dir() else "latest"
+        path, revision = _custom_model_path(choice.model_id, report)
+        family = None
 
-    def build() -> SpeechRecognizer:
-        if family == "qwen3_asr":
-            return _QwenRecognizer(torch, path, hardware, dtype)
-        return _NemotronRecognizer(torch, path, hardware, dtype)
+    def build() -> _Recognizer:
+        return _Recognizer(engine, path, family, hardware, output)
 
-    key = ("asr", path, hardware.device_string, str(dtype))
-    return _cached(key, build), revision
+    key = ("asr", str(path), hardware.device, str(hardware.gpu_index))
+    return _cached(key, build), revision, path
 
 
-def _transcribe_in_batches(
-    torch: Any,
-    hardware: Hardware,
-    recognizer: SpeechRecognizer,
-    pieces: Sequence[Any],
-    indices: Sequence[int],
+def _transcribe(
+    recognizer: _Recognizer,
+    piece: Any,
     language: str | None,
-    batch_size: int,
-    on_done: Callable[[int], None],
-) -> tuple[dict[int, tuple[str, str | None]], int]:
-    """Transcribe pieces in length order, halving the batch after out-of-memory errors."""
-    order = sorted(indices, key=lambda index: len(pieces[index]))
-    results: dict[int, tuple[str, str | None]] = {}
-    position = 0
-    while position < len(order):
-        ids = order[position : position + batch_size]
-        try:
-            outputs = recognizer.transcribe([pieces[index] for index in ids], language)
-        except RuntimeError as exc:
-            if not _is_out_of_memory(exc):
-                raise
-            _free_memory(torch, hardware)
-            if batch_size == 1:
-                raise ProviderError(
-                    ui_text.local_out_of_memory(hardware.describe())
-                ) from exc
-            batch_size //= 2
-            continue
-        results.update(zip(ids, outputs))
-        position += len(ids)
-        on_done(position)
-    return results, batch_size
+    hardware: Hardware,
+    output: _EngineOutput,
+) -> str:
+    try:
+        return recognizer.transcribe(piece, language)
+    except RuntimeError as exc:
+        raise ProviderError(
+            ui_text.local_engine_failed(
+                "transcribe a speech window", hardware.describe(), output.tail()
+            )
+        ) from exc
 
 
 def run_local_transcription(
@@ -514,14 +443,12 @@ def run_local_transcription(
     """
     report = progress or _silent
     started = time.perf_counter()
-    torch = import_torch()
     hardware = detect_hardware()
     for note in hardware.notes:
         report(ui_text.warning(note))
     choice = resolve_local_model(
         config.local_model, hardware, source=config.local_model_source
     )
-    dtype = _compute_dtype(torch, hardware)
     report(
         ui_text.local_model_selected(
             choice.alias, choice.label, hardware.describe(), choice.reason
@@ -541,19 +468,25 @@ def run_local_transcription(
                 )
             )
 
+    engine = _engine(hardware)
+    output = _EngineOutput()
     report(ui_text.local_finding_speakers(DIARIZATION_MODEL.repo_id))
     diarization_started = time.perf_counter()
-    turns = find_speaker_turns(torch, audio, hardware, report)
+    turns = find_speaker_turns(engine, audio, hardware, output, report)
     diarization_seconds = time.perf_counter() - diarization_started
-    _free_memory(torch, hardware)
     windows = group_turns(turns)
 
-    recognizer, revision = _load_recognizer(torch, choice, hardware, dtype, report)
+    recognizer, revision, path = _load_recognizer(
+        engine, choice, hardware, output, report
+    )
     main_language = language_code(config.language)
     if main_language and not recognizer.supports(main_language):
         raise ValueError(
             ui_text.local_language_unsupported(config.language, choice.label)
         )
+    if main_language is None and not recognizer.detects_language:
+        raise ValueError(ui_text.local_language_required(choice.label))
+    first_language = None if recognizer.detects_language else main_language
 
     recognition_started = time.perf_counter()
     pieces = [
@@ -564,43 +497,31 @@ def run_local_transcription(
         ]
         for window in windows
     ]
-    batch_size = ACCELERATOR_BATCH_SIZE if hardware.device != "cpu" else CPU_BATCH_SIZE
     report(ui_text.local_transcribing(len(windows), choice.label))
     ticker = _Ticker(
         len(windows),
         lambda percent: report(ui_text.local_recognition_progress(percent)),
     )
-    results, batch_size = _transcribe_in_batches(
-        torch,
-        hardware,
-        recognizer,
-        pieces,
-        range(len(pieces)),
-        None,
-        batch_size,
-        ticker.update,
-    )
-    texts = [results[index][0] for index in range(len(windows))]
+    texts: list[str] = []
+    for done, piece in enumerate(pieces, start=1):
+        texts.append(_transcribe(recognizer, piece, first_language, hardware, output))
+        ticker.update(done)
     languages = [
-        results[index][1] if texts[index] else None for index in range(len(windows))
+        (first_language or written_language(text, main_language)) if text else None
+        for text in texts
     ]
 
-    target, retry = plan_language_retry(
-        languages, [window.end - window.start for window in windows], main_language
+    target, retry = (
+        plan_language_retry(
+            languages, [window.end - window.start for window in windows], main_language
+        )
+        if first_language is None
+        else (first_language, [])
     )
     if target and retry and recognizer.supports(target):
         report(ui_text.local_language_retry(len(retry), target))
-        retried, batch_size = _transcribe_in_batches(
-            torch,
-            hardware,
-            recognizer,
-            pieces,
-            retry,
-            target,
-            batch_size,
-            _silent_count,
-        )
-        for index, (text, _language) in retried.items():
+        for index in retry:
+            text = _transcribe(recognizer, pieces[index], target, hardware, output)
             texts[index] = text
             languages[index] = target if text else None
     else:
@@ -622,7 +543,7 @@ def run_local_transcription(
         }
         if config.diarization:
             segment["speaker"] = {"label": str(labels[window.speaker])}
-        if language:
+        if language and language != UNDETERMINED_LATIN:
             segment["language"] = language
         segments.append(segment)
 
@@ -635,15 +556,15 @@ def run_local_transcription(
         "model_id": choice.model_id,
         "model_alias": choice.alias,
         "model_revision": revision,
+        "model_file": path.name,
         "model_choice": choice.reason,
         "diarization_model": (
             DIARIZATION_MODEL.repo_id
             if config.diarization
             else ui_text.local_speech_detection_only(DIARIZATION_MODEL.repo_id)
         ),
+        "engine": ui_text.local_engine_label(engine_version(), recognizer.backend),
         "device": hardware.describe(),
-        "dtype": str(dtype).removeprefix("torch."),
-        "batch_size": batch_size,
         "speakers": len(labels) if config.diarization else None,
         "windows": len(windows),
         "language_retries": len(retry),
@@ -655,10 +576,6 @@ def run_local_transcription(
     speakers = len(labels) if config.diarization else None
     report(ui_text.local_finished(processing_seconds, len(segments), speakers))
     return LocalRun(response=response, details=details)
-
-
-def _silent_count(_done: int) -> None:
-    return None
 
 
 def transcribe_local_file(audio_path: str | Path, config: ProviderConfig) -> JsonObject:

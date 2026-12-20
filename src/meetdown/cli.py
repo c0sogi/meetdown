@@ -910,8 +910,9 @@ def build_replay_command(
     local = provider_config.provider == PROVIDER_LOCAL
     parts: list[object] = ["uvx"]
     if local:
-        if sys.platform != "darwin":
-            parts.extend(["--torch-backend", "auto"])
+        index = ui_text.engine_gpu_index()
+        if index:
+            parts.extend(["--index", index])
         parts.extend(["--from", f"{APP_NAME}[local]"])
     parts.append(APP_NAME)
 
@@ -1555,8 +1556,8 @@ def _local_summary(processing: JsonObject) -> JsonObject | None:
         "model_alias",
         "model_choice",
         "model_revision",
+        "engine",
         "device",
-        "dtype",
         "speakers",
         "processing_seconds",
     )
@@ -1899,7 +1900,7 @@ def build_models_renderable(overview: JsonObject) -> Group:
     facts.add_column(style="bold yellow", no_wrap=True)
     facts.add_column()
     device = str(hardware.get("description"))
-    if not hardware.get("detected_with_torch"):
+    if not hardware.get("detected_with_engine"):
         device += ui_text.MODELS_PREDICTED_SUFFIX
     default_text = str(overview.get("default"))
     if overview.get("default_source") == "environment":

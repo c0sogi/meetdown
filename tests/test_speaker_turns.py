@@ -3,10 +3,12 @@ import pytest
 from meetdown.speaker_turns import (
     Turn,
     group_turns,
+    labels_from_turns,
     move_forced_cuts_to_quiet,
     plan_language_retry,
     speakers_by_first_appearance,
     turns_from_frame_labels,
+    written_language,
 )
 
 
@@ -106,3 +108,76 @@ def test_no_detected_language_means_no_retry(main_language: str | None) -> None:
         main_language,
         [],
     )
+
+
+def test_turns_are_painted_onto_frames() -> None:
+    labels = labels_from_turns([(0.0, 0.05, 0), (0.08, 0.1, 1)], 0.12)
+
+    assert labels == [0, 0, 0, 0, 0, -1, -1, -1, 1, 1, -1, -1]
+
+
+def test_where_turns_overlap_the_longer_turn_keeps_the_frames() -> None:
+    long_turn, interjection = (0.0, 1.0, 0), (0.4, 0.5, 1)
+
+    for order in ([long_turn, interjection], [interjection, long_turn]):
+        labels = labels_from_turns(order, 1.0)
+        assert set(labels) == {0}
+
+
+def test_painted_turns_follow_the_usual_turn_rules() -> None:
+    # A 0.5 s pause merges; the 0.1 s blip is folded into the turn before it.
+    labels = labels_from_turns([(0.0, 2.0, 0), (2.5, 4.0, 0), (6.0, 6.1, 1)], 7.0)
+
+    turns = turns_from_frame_labels(labels)
+
+    assert [(turn.start, turn.speaker) for turn in turns] == [(0.0, 0)]
+    assert turns[0].end == pytest.approx(6.1)
+
+
+@pytest.mark.parametrize(
+    ("text", "main_language", "expected"),
+    [
+        ("회의를 시작하겠습니다. sensor 결과를 보죠", None, "ko"),
+        ("We will review the sensor results.", None, "und-Latn"),
+        ("Nous allons commencer la réunion.", None, "und-Latn"),
+        ("Nous allons commencer la réunion.", "fr", "fr"),
+        ("We will review the sensor results.", "ko", "en"),
+        ("Wir prüfen die Ergebnisse.", "de", "de"),
+        ("会議を始めます", None, "ja"),
+        ("我们开始开会", None, "zh"),
+        ("我们开始开会", "yue", "yue"),
+        ("Начнём совещание", None, "ru"),
+        ("", None, None),
+        ("12 34 ...", None, None),
+    ],
+)
+def test_written_language_follows_the_script(
+    text: str, main_language: str | None, expected: str | None
+) -> None:
+    assert written_language(text, main_language) == expected
+
+
+def test_a_latin_script_meeting_in_auto_mode_retries_nothing() -> None:
+    # A French meeting with an Arabic-script window: auto mode cannot tell French
+    # from English by script, so it forces neither on the odd window.
+    texts = ["Nous allons commencer la réunion.", "Voici les résultats.", "مرحبا"]
+    languages = [written_language(text) for text in texts]
+
+    assert languages == ["und-Latn", "und-Latn", "ar"]
+    assert plan_language_retry(languages, [10.0, 10.0, 1.0], None) == (None, [])
+
+
+def test_latin_windows_in_a_korean_meeting_are_kept() -> None:
+    languages = ["ko", "und-Latn", "ko", "zh"]
+
+    assert plan_language_retry(languages, [10.0, 1.0, 10.0, 1.0], None) == ("ko", [3])
+
+
+def test_korean_written_in_han_is_retried_as_korean() -> None:
+    texts = ["회의를 시작하겠습니다", "我们开始", "네"]
+    languages = [written_language(text) for text in texts]
+
+    target, retry = plan_language_retry(languages, [10.0, 1.0, 1.0], None)
+
+    assert languages == ["ko", "zh", "ko"]
+    assert (target, retry) == ("ko", [1])
